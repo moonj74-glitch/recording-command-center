@@ -34,9 +34,12 @@ def main(argv=None) -> int:
     p.add_argument("--version", action="version", version=f"rcc {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    for name in ("serve", "add", "search", "stats"):
+    for name in ("serve", "add", "search", "stats", "export"):
         sp = sub.add_parser(name)
         sp.add_argument("--db", required=True, help="path to the SQLite database file")
+    sub.choices["export"].add_argument("--id", type=int, required=True, help="recording id")
+    sub.choices["export"].add_argument("--fmt", choices=["srt", "txt", "docx"], default="srt")
+    sub.choices["export"].add_argument("--out", required=True, help="new output file path")
     sub.choices["serve"].add_argument("--host", default="127.0.0.1")
     sub.choices["serve"].add_argument("--port", type=int, default=8765)
     sub.choices["serve"].add_argument("--token", default=None,
@@ -55,6 +58,16 @@ def main(argv=None) -> int:
         return 0
     if a.cmd == "search":
         print(json.dumps(store.search(a.q), indent=2))
+        return 0
+    if a.cmd == "export":
+        from .export import render
+        rec = store.get(a.id)
+        if not rec:
+            t.fail(f"no recording with id {a.id}")
+        data, _ = render(a.fmt, rec, store.segments(rec["id"]))
+        out = t.approved(a.out, exists=False)
+        out.write_bytes(data)
+        print(f"Wrote {out} ({a.fmt}, {len(store.segments(rec['id']))} segments)")
         return 0
     if a.cmd == "add":
         audio = t.approved(a.audio, exists=True)

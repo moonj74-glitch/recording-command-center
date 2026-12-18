@@ -105,6 +105,24 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
                     return self._json({"error": "not found"}, 404)
                 rec["segments"] = store.segments(rec["id"])
                 return self._json(rec)
+            m = re.fullmatch(r"/api/recordings/(\d+)/export", u.path)
+            if m:
+                from .export import render, FORMATS
+                rec = store.get(int(m.group(1)))
+                if not rec:
+                    return self._json({"error": "not found"}, 404)
+                fmt = q.get("fmt", ["srt"])[0]
+                if fmt not in FORMATS:
+                    return self._json({"error": "choose srt, txt or docx"}, 400)
+                data, ctype = render(fmt, rec, store.segments(rec["id"]))
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Disposition",
+                                  f'attachment; filename="{rec["filename"]}.{fmt}"')
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
             m = re.fullmatch(r"/api/recordings/(\d+)/audio", u.path)
             if m:
                 rec = store.get(int(m.group(1)))
