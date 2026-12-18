@@ -1,0 +1,88 @@
+"""Recording Command Center CLI.
+
+    py -m rcc serve --db recordings.db [--host 127.0.0.1] [--port 8765] [--token SECRET]
+    py -m rcc add --db recordings.db --audio C:\\...\\rec.wav [--run]
+    py -m rcc search --db recordings.db --q "keyword"
+    py -m rcc stats --db recordings.db
+
+Local only. Audio and transcripts never leave this machine; phone access goes
+over LAN/Tailscale with the token. Transcription uses the local Whisper model.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "local-tape-transcriber"))
+
+import transcriber as t  # approved-path rules
+
+from . import __version__
+from .storage import Store, sha256_file
+
+
+def _store(args):
+    p = Path(args.db)
+    db = t.approved(args.db, exists=p.exists())  # create new, or open an existing DB
+    return Store(db)
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="rcc", description=__doc__)
+    p.add_argument("--version", action="version", version=f"rcc {__version__}")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    for name in ("serve", "add", "search", "stats"):
+        sp = sub.add_parser(name)
+        sp.add_argument("--db", required=True, help="path to the SQLite database file")
+    sub.choices["serve"].add_argument("--host", default="127.0.0.1")
+    sub.choices["serve"].add_argument("--port", type=int, default=8765)
+    sub.choices["serve"].add_argument("--token", default=None,
+                                      help="required for phone access; omit for localhost-only")
+    sub.choices["serve"].add_argument("--uploads", default=None, help="upload folder (default <db dir>/uploads)")
+    sub.choices["serve"].add_argument("--threads", type=int, default=2, choices=[1, 2, 3, 4])
+    sub.choices["add"].add_argument("--audio", required=True)
+    sub.choices["add"].add_argument("--run", action="store_true", help="transcribe now on local CPU")
+    sub.choices["search"].add_argument("--q", required=True)
+
+    a = p.parse_args(argv)
+    store = _store(a)
+
+    if a.cmd == "stats":
+        print(json.dumps(store.stats(), indent=2))
+        return 0
+    if a.cmd == "search":
+        print(json.dumps(store.search(a.q), indent=2))
+        return 0
+    if a.cmd == "add":
+        audio = t.approved(a.audio, exists=True)
+        rec = store.add_recording(audio.name, audio, sha256_file(audio), t.probe(audio))
+        print(json.dumps(rec, indent=2))
+        if a.run:
+            from .transcribe import model_ready, transcribe_file
+            if not model_ready():
+                t.fail("Local Whisper model is missing (expected under local-tape-transcriber/models).")
+            segs = transcribe_file(audio)
+            store.replace_segments(rec["id"], segs)
+            store.set_status(rec["id"], "transcribed")
+            print(f"Transcribed locally: {len(segs)} segments. api_calls=0")
+        return 0
+    if a.cmd == "serve":
+        from .server import make_server
+        uploads = Path(a.uploads) if a.uploads else store.path.parent / "uploads"
+        srv = make_server(store, uploads, host=a.host, port=a.port, token=a.token, threads=a.threads)
+        print(f"Recording Command Center v{__version__} on http://{a.host}:{a.port} "
+              f"(db {store.path}, uploads {uploads}, token {'set' if a.token else 'OFF — localhost only'})")
+        print("Local only: audio and transcripts stay on this machine. Ctrl+C to stop.")
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

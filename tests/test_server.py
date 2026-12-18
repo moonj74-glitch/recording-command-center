@@ -1,0 +1,85 @@
+import http.client
+import json
+import threading
+
+import pytest
+
+from rcc.server import make_server
+from rcc.storage import Store
+
+
+@pytest.fixture
+def env(tmp_path):
+    store = Store(tmp_path / "db.sqlite")
+    calls = []
+
+    def fake_transcriber(path, threads):
+        calls.append(str(path))
+        return [{"start": 0.0, "end": 1.0, "text": "hello from the porch"}]
+
+    srv = make_server(store, tmp_path / "uploads", host="127.0.0.1", port=0,
+                      token="sekret", transcriber=fake_transcriber)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_address[1]
+    yield store, calls, port
+    srv.shutdown()
+    store.close()
+
+
+def req(port, method, path, body=None, token="sekret"):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    if token:
+        path += ("&" if "?" in path else "?") + "token=" + token
+    c.request(method, path, body=body)
+    r = c.getresponse()
+    data = r.read()
+    c.close()
+    return r.status, data
+
+
+def test_token_required(env):
+    _, _, port = env
+    status, _ = req(port, "GET", "/api/recordings", token=None)
+    assert status == 401
+    status, _ = req(port, "GET", "/api/recordings", token="wrong")
+    assert status == 401
+    status, _ = req(port, "GET", "/api/recordings")
+    assert status == 200
+
+
+def test_upload_list_search_audio_transcribe(env):
+    store, calls, port = env
+    status, data = req(port, "POST", "/api/upload?name=porch.wav", body=b"RIFF fake audio")
+    assert status == 200
+    rec = json.loads(data)["recording"]
+    assert rec["filename"] == "porch.wav"
+
+    status, data = req(port, "GET", "/api/recordings")
+    assert any(r["id"] == rec["id"] for r in json.loads(data))
+
+    # preview must not call the model
+    status, data = req(port, "POST", f"/api/recordings/{rec['id']}/transcribe")
+    assert status == 200 and json.loads(data)["mode"] == "preview" and calls == []
+
+    # run transcribes via the (fake) local engine and stores segments
+    status, data = req(port, "POST", f"/api/recordings/{rec['id']}/transcribe?run=1")
+    assert status == 200 and json.loads(data)["segments"] == 1 and calls
+    assert store.get(rec["id"])["status"] == "transcribed"
+
+    status, data = req(port, "GET", f"/api/recordings/{rec['id']}")
+    assert json.loads(data)["segments"][0]["text"] == "hello from the porch"
+
+    status, data = req(port, "GET", "/api/search?q=porch")
+    assert len(json.loads(data)) == 1
+
+    status, data = req(port, "GET", f"/api/recordings/{rec['id']}/audio")
+    assert status == 200 and data == b"RIFF fake audio"
+
+    status, data = req(port, "GET", "/")
+    assert status == 200 and b"Recording Command Center" in data
+
+
+def test_upload_rejects_non_audio(env):
+    _, _, port = env
+    status, _ = req(port, "POST", "/api/upload?name=notes.txt", body=b"hello")
+    assert status == 400
