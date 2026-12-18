@@ -10,10 +10,14 @@ def _srt_stamp(seconds: float) -> str:
     return f"{h:02d}:{m:02d}:{s:06.3f}".replace(".", ",")
 
 
+def _spk(s: dict) -> str:
+    return f"{s['speaker']}: " if s.get("speaker") else ""
+
+
 def to_srt(segments: list[dict]) -> str:
     blocks = []
     for i, s in enumerate(segments, 1):
-        blocks.append(f"{i}\n{_srt_stamp(s['start'])} --> {_srt_stamp(s['end'])}\n{s['text']}\n")
+        blocks.append(f"{i}\n{_srt_stamp(s['start'])} --> {_srt_stamp(s['end'])}\n{_spk(s)}{s['text']}\n")
     return "\n".join(blocks)
 
 
@@ -25,7 +29,7 @@ def to_txt(rec: dict, segments: list[dict]) -> str:
     ]
     for s in segments:
         stamp = f"[{int(s['start'] // 60):02d}:{s['start'] % 60:05.2f}]"
-        lines.append(f"{stamp} {s['text']}")
+        lines.append(f"{stamp} {_spk(s)}{s['text']}")
     return "\n".join(lines) + "\n"
 
 
@@ -40,6 +44,8 @@ def to_docx_bytes(rec: dict, segments: list[dict]) -> bytes:
     for s in segments:
         p = doc.add_paragraph()
         p.add_run(f"[{s['start']:.1f}s] ").bold = True
+        if s.get("speaker"):
+            p.add_run(f"{s['speaker']}: ").bold = True
         p.add_run(s["text"])
     buf = io.BytesIO()
     doc.save(buf)

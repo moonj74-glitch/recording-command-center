@@ -36,10 +36,15 @@ async function load(){ const rs = await j('/api/recordings'); list.innerHTML = r
   <button onclick=play(${r.id})>open</button>
   <button onclick=tr(${r.id})>transcribe</button></div>`).join(''); }
 async function play(id){ const d = await j('/api/recordings/'+id);
- segs.innerHTML = '<audio controls src="/api/recordings/'+id+'/audio'+(T?'?token='+T:'')+'"></audio>\\n' +
-  d.segments.map(s => `<a class=ts data-t=${s.start}>[${s.start.toFixed(1)}]</a> ${s.text}`).join('\\n');
- document.querySelectorAll('a.ts').forEach(a => a.onclick = () => {
-   const au = document.querySelector('audio'); au.currentTime = +a.dataset.t; au.play(); }); }
+ segs.innerHTML = '<audio controls src="/api/recordings/'+id+'/audio'+(T?'?token='+T:''')+'"></audio>\\n' +
+  d.segments.map(s => `<a class=ts data-t=${s.start} title="double-click to label speaker">[${s.start.toFixed(1)}]</a> ${(s.speaker?s.speaker+': ':'')}${s.text}`).join('\\n');
+ document.querySelectorAll('a.ts').forEach((a, i) => { a.onclick = () => {
+   const au = document.querySelector('audio'); au.currentTime = +a.dataset.t; au.play(); };
+   a.ondblclick = async () => { const name = prompt('Speaker for this line:', a.dataset.sp || '');
+     if (name === null) return;
+     await fetch('/api/recordings/'+id+'/speaker'+(T?'?token='+T:''), {method:'POST',
+       headers:{'Content-Type':'application/json'}, body: JSON.stringify({index: i, speaker: name})});
+     play(id); }; a.dataset.sp = d.segments[i].speaker || ''; }); }
 async function tr(id){ msg.textContent = 'transcribing (local, may take a while)...';
  const r = await fetch('/api/recordings/'+id+'/transcribe?run=1'+(T?'&token='+T:''), {method:'POST'});
  msg.textContent = (await r.json()).note || 'done'; load(); }
@@ -151,6 +156,17 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
                 dest.write_bytes(body)
                 rec = store.add_recording(dest.name, dest, sha256_file(dest))
                 return self._json({"ok": True, "recording": rec})
+            m = re.fullmatch(r"/api/recordings/(\d+)/speaker", u.path)
+            if m:
+                rec = store.get(int(m.group(1)))
+                if not rec:
+                    return self._json({"error": "not found"}, 404)
+                try:
+                    body = json.loads(body.decode("utf-8") or "{}")
+                    store.set_speaker(rec["id"], int(body["index"]), str(body.get("speaker") or "") or None)
+                except (ValueError, KeyError, json.JSONDecodeError) as e:
+                    return self._json({"error": str(e)}, 400)
+                return self._json({"ok": True, "speakers": store.speakers(rec["id"])})
             m = re.fullmatch(r"/api/recordings/(\d+)/transcribe", u.path)
             if m:
                 rec = store.get(int(m.group(1)))

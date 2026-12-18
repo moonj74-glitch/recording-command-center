@@ -21,10 +21,13 @@ CREATE TABLE IF NOT EXISTS segments (
   recording_id INTEGER NOT NULL REFERENCES recordings(id),
   start REAL NOT NULL,
   end REAL NOT NULL,
-  text TEXT NOT NULL
+  text TEXT NOT NULL,
+  speaker TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_segments_rec ON segments(recording_id);
 """
+
+MIGRATIONS = ["ALTER TABLE segments ADD COLUMN speaker TEXT"]
 
 
 def sha256_file(path: Path) -> str:
@@ -46,6 +49,12 @@ class Store:
         self.db = sqlite3.connect(str(self.path), check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        cols = {r["name"] for r in self.db.execute("PRAGMA table_info(segments)")}
+        for m in MIGRATIONS:
+            col = m.split("ADD COLUMN")[1].strip().split()[0]
+            if col not in cols:
+                self.db.execute(m)
+        self.db.commit()
 
     def close(self):
         self.db.close()
@@ -85,17 +94,31 @@ class Store:
     def replace_segments(self, rid: int, segments: list[dict]):
         self.db.execute("DELETE FROM segments WHERE recording_id=?", (rid,))
         self.db.executemany(
-            "INSERT INTO segments (recording_id, start, end, text) VALUES (?,?,?,?)",
-            [(rid, float(s["start"]), float(s["end"]), s["text"]) for s in segments])
+            "INSERT INTO segments (recording_id, start, end, text, speaker) VALUES (?,?,?,?,?)",
+            [(rid, float(s["start"]), float(s["end"]), s["text"], s.get("speaker")) for s in segments])
         self.db.commit()
 
     def segments(self, rid: int) -> list[dict]:
         return [dict(r) for r in self.db.execute(
-            "SELECT start, end, text FROM segments WHERE recording_id=? ORDER BY start", (rid,))]
+            "SELECT start, end, text, speaker FROM segments WHERE recording_id=? ORDER BY start", (rid,))]
+
+    def set_speaker(self, rid: int, index: int, speaker: str):
+        """Label segment `index` (0-based, in time order) of recording rid."""
+        rows = self.db.execute(
+            "SELECT id FROM segments WHERE recording_id=? ORDER BY start", (rid,)).fetchall()
+        if not 0 <= index < len(rows):
+            raise ValueError(f"segment index {index} out of range (0..{len(rows) - 1})")
+        self.db.execute("UPDATE segments SET speaker=? WHERE id=?", (speaker, rows[index]["id"]))
+        self.db.commit()
+
+    def speakers(self, rid: int) -> list[str]:
+        return [r["speaker"] for r in self.db.execute(
+            "SELECT DISTINCT speaker FROM segments WHERE recording_id=? AND speaker IS NOT NULL"
+            " ORDER BY speaker", (rid,))]
 
     def search(self, q: str, limit: int = 50) -> list[dict]:
         rows = self.db.execute(
-            "SELECT s.start, s.end, s.text, r.id AS recording_id, r.filename"
+            "SELECT s.start, s.end, s.text, s.speaker, r.id AS recording_id, r.filename"
             " FROM segments s JOIN recordings r ON r.id=s.recording_id"
             " WHERE s.text LIKE ? ESCAPE '\\' ORDER BY r.created DESC LIMIT ?",
             (_like(q), limit)).fetchall()

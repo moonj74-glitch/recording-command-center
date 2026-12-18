@@ -34,9 +34,13 @@ def main(argv=None) -> int:
     p.add_argument("--version", action="version", version=f"rcc {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    for name in ("serve", "add", "search", "stats", "export"):
+    for name in ("serve", "add", "search", "stats", "export", "label"):
         sp = sub.add_parser(name)
         sp.add_argument("--db", required=True, help="path to the SQLite database file")
+    sub.choices["label"].add_argument("--id", type=int, required=True, help="recording id")
+    sub.choices["label"].add_argument("--seg", type=int, required=True,
+                                      help="segment index (0-based, in time order)")
+    sub.choices["label"].add_argument("--speaker", required=True, help="speaker name (empty to clear)")
     sub.choices["export"].add_argument("--id", type=int, required=True, help="recording id")
     sub.choices["export"].add_argument("--fmt", choices=["srt", "txt", "docx"], default="srt")
     sub.choices["export"].add_argument("--out", required=True, help="new output file path")
@@ -58,6 +62,10 @@ def main(argv=None) -> int:
         return 0
     if a.cmd == "search":
         print(json.dumps(store.search(a.q), indent=2))
+        return 0
+    if a.cmd == "label":
+        store.set_speaker(a.id, a.seg, a.speaker)
+        print(json.dumps({"ok": True, "speakers": store.speakers(a.id)}))
         return 0
     if a.cmd == "export":
         from .export import render
