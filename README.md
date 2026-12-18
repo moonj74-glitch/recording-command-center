@@ -15,9 +15,14 @@ Transcription uses the same Faster Whisper model already installed for
 ```
 py -m rcc serve --db C:\...\recordings.db --token SOMETHcret   # add --host 0.0.0.0 for phone access
 py -m rcc add   --db C:\...\recordings.db --audio C:\...\rec.wav --run
+py -m rcc watch --db C:\...\recordings.db --inbox C:\...\PLAUD-exports [--run] [--once]
 py -m rcc search --db C:\...\recordings.db --q "keyword"
 py -m rcc stats --db C:\...\recordings.db
 ```
+
+`watch` polls an inbox folder (e.g. a PLAUD-cloud-synced export folder) and
+registers every new audio file by hash; with `--run` it also transcribes them
+locally. `--once` does a single pass (cron-friendly). Nothing is ever uploaded.
 
 - `serve` starts the portal: list recordings, upload audio from the phone
   browser, search transcripts, play audio with clickable timestamps, and

@@ -75,6 +75,11 @@ class Store:
         row = self.db.execute("SELECT * FROM recordings WHERE path=?", (str(path),)).fetchone()
         return dict(row) if row else None
 
+    def find_by_sha(self, sha256: str) -> dict:
+        row = self.db.execute(
+            "SELECT * FROM recordings WHERE sha256=? AND status!='duplicate'", (sha256,)).fetchone()
+        return dict(row) if row else None
+
     def get(self, rid: int) -> dict:
         row = self.db.execute("SELECT * FROM recordings WHERE id=?", (rid,)).fetchone()
         return dict(row) if row else None

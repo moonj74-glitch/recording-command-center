@@ -34,9 +34,13 @@ def main(argv=None) -> int:
     p.add_argument("--version", action="version", version=f"rcc {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    for name in ("serve", "add", "search", "stats", "export", "label"):
+    for name in ("serve", "add", "search", "stats", "export", "label", "watch"):
         sp = sub.add_parser(name)
         sp.add_argument("--db", required=True, help="path to the SQLite database file")
+    sub.choices["watch"].add_argument("--inbox", required=True, help="folder to poll for new audio exports")
+    sub.choices["watch"].add_argument("--run", action="store_true", help="also transcribe new files on local CPU")
+    sub.choices["watch"].add_argument("--once", action="store_true", help="single pass instead of polling")
+    sub.choices["watch"].add_argument("--interval", type=float, default=30.0, help="poll seconds (default 30)")
     sub.choices["label"].add_argument("--id", type=int, required=True, help="recording id")
     sub.choices["label"].add_argument("--seg", type=int, required=True,
                                       help="segment index (0-based, in time order)")
@@ -62,6 +66,12 @@ def main(argv=None) -> int:
         return 0
     if a.cmd == "search":
         print(json.dumps(store.search(a.q), indent=2))
+        return 0
+    if a.cmd == "watch":
+        from .watcher import watch_inbox
+        inbox = t.approved(a.inbox, exists=True, folder=True)
+        n = watch_inbox(store, inbox, transcribe=a.run, once=a.once, interval=a.interval)
+        print(json.dumps({"new_recordings": n}))
         return 0
     if a.cmd == "label":
         store.set_speaker(a.id, a.seg, a.speaker)
