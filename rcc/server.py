@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
@@ -17,6 +18,8 @@ from . import __version__
 
 AUDIO_EXTS = {".wav": "audio/wav", ".mp3": "audio/mpeg", ".m4a": "audio/mp4",
               ".ogg": "audio/ogg", ".flac": "audio/flac", ".webm": "audio/webm"}
+
+MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB per upload
 
 PAGE = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>Recording Command Center</title>
@@ -31,13 +34,14 @@ input,button{font:inherit} .rec{border:1px solid #ccc;border-radius:8px;padding:
 <script>
 const T = new URLSearchParams(location.search).get('token') || '';
 const j = (p) => fetch(p + (T ? (p.includes('?')?'&':'?') + 'token=' + T : '')).then(r => r.json());
+const esc = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function load(){ const rs = await j('/api/recordings'); list.innerHTML = rs.map(r =>
- `<div class=rec><b>${r.filename}</b> — ${r.status}${r.duration?' · '+r.duration.toFixed(0)+'s':''}
+ `<div class=rec><b>${esc(r.filename)}</b> — ${esc(r.status)}${r.duration?' · '+r.duration.toFixed(0)+'s':''}
   <button onclick=play(${r.id})>open</button>
   <button onclick=tr(${r.id})>transcribe</button></div>`).join(''); }
 async function play(id){ const d = await j('/api/recordings/'+id);
  segs.innerHTML = '<audio controls src="/api/recordings/'+id+'/audio'+(T?'?token='+T:''')+'"></audio>\\n' +
-  d.segments.map(s => `<a class=ts data-t=${s.start} title="double-click to label speaker">[${s.start.toFixed(1)}]</a> ${(s.speaker?s.speaker+': ':'')}${s.text}`).join('\\n');
+  d.segments.map(s => `<a class=ts data-t=${s.start} title="double-click to label speaker">[${s.start.toFixed(1)}]</a> ${(s.speaker?esc(s.speaker)+': ':'')}${esc(s.text)}`).join('\\n');
  document.querySelectorAll('a.ts').forEach((a, i) => { a.onclick = () => {
    const au = document.querySelector('audio'); au.currentTime = +a.dataset.t; au.play(); };
    a.ondblclick = async () => { const name = prompt('Speaker for this line:', a.dataset.sp || '');
@@ -50,7 +54,7 @@ async function tr(id){ msg.textContent = 'transcribing (local, may take a while)
  msg.textContent = (await r.json()).note || 'done'; load(); }
 async function search(){ const q = document.getElementById('q').value; if(!q) return load();
  const rs = await j('/api/search?q='+encodeURIComponent(q));
- segs.innerHTML = rs.map(s => `<div><b>${s.filename}</b> <a class=ts data-id=${s.recording_id} data-t=${s.start}>[${s.start.toFixed(1)}]</a> ${s.text}</div>`).join('');
+ segs.innerHTML = rs.map(s => `<div><b>${esc(s.filename)}</b> <a class=ts data-id=${s.recording_id} data-t=${s.start}>[${s.start.toFixed(1)}]</a> ${esc(s.text)}</div>`).join('');
  document.querySelectorAll('#segs a.ts').forEach(a => a.onclick = () => play(+a.dataset.id)); }
 async function upload(){ const f = document.getElementById('f').files[0]; if(!f) return;
  msg.textContent = 'uploading...';
@@ -65,6 +69,7 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
     uploads = Path(uploads)
     uploads.mkdir(parents=True, exist_ok=True)
     transcriber = transcriber or (lambda p, t: __import__("rcc.transcribe", fromlist=["transcribe_file"]).transcribe_file(p, t))
+    db_lock = threading.Lock()  # serialize SQLite writes across request threads
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -144,17 +149,23 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
             if not self._authorized(q):
                 return self._json({"error": "unauthorized"}, 401)
             length = int(self.headers.get("Content-Length") or 0)
+            if length > MAX_UPLOAD_BYTES:
+                return self._json({"error": f"upload too large (max {MAX_UPLOAD_BYTES // 2**30} GB)"}, 413)
             body = self.rfile.read(length) if length else b""
             if u.path == "/api/upload":
                 name = (q.get("name", ["recording.bin"])[0]).replace("/", "_").replace("\\", "_")
                 ext = Path(name).suffix.lower()
                 if ext not in AUDIO_EXTS:
                     return self._json({"error": "unsupported audio extension"}, 400)
-                dest = uploads / name
-                if dest.exists():
-                    dest = uploads / f"{Path(name).stem}-{len(body)}{ext}"
-                dest.write_bytes(body)
-                rec = store.add_recording(dest.name, dest, sha256_file(dest))
+                with db_lock:
+                    dest = uploads / name
+                    if dest.exists():
+                        dest = uploads / f"{Path(name).stem}-{len(body)}{ext}"
+                    dest.write_bytes(body)
+                    try:
+                        rec = store.add_recording(dest.name, dest, sha256_file(dest))
+                    except ValueError as e:
+                        return self._json({"error": str(e)}, 409)
                 return self._json({"ok": True, "recording": rec})
             m = re.fullmatch(r"/api/recordings/(\d+)/speaker", u.path)
             if m:
@@ -162,11 +173,13 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
                 if not rec:
                     return self._json({"error": "not found"}, 404)
                 try:
-                    body = json.loads(body.decode("utf-8") or "{}")
-                    store.set_speaker(rec["id"], int(body["index"]), str(body.get("speaker") or "") or None)
+                    payload = json.loads(body.decode("utf-8") or "{}")
+                    with db_lock:
+                        store.set_speaker(rec["id"], int(payload["index"]), str(payload.get("speaker") or "") or None)
+                        speakers = store.speakers(rec["id"])
                 except (ValueError, KeyError, json.JSONDecodeError) as e:
                     return self._json({"error": str(e)}, 400)
-                return self._json({"ok": True, "speakers": store.speakers(rec["id"])})
+                return self._json({"ok": True, "speakers": speakers})
             m = re.fullmatch(r"/api/recordings/(\d+)/transcribe", u.path)
             if m:
                 rec = store.get(int(m.group(1)))
@@ -179,9 +192,19 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
                 from .transcribe import model_ready
                 if not model_ready():
                     return self._json({"error": "local Whisper model not installed"}, 503)
+                with db_lock:
+                    old = store.segments(rec["id"])
                 segs = transcriber(Path(rec["path"]), threads)
-                store.replace_segments(rec["id"], segs)
-                store.set_status(rec["id"], "transcribed")
+                # Keep speaker labels across a re-transcription: match by start
+                # time within half a second.
+                labels = {round(s["start"], 1): s.get("speaker") for s in old if s.get("speaker")}
+                for s in segs:
+                    near = min(labels, key=lambda t: abs(t - s["start"]), default=None)
+                    if near is not None and abs(near - s["start"]) <= 0.5:
+                        s["speaker"] = labels[near]
+                with db_lock:
+                    store.replace_segments(rec["id"], segs)
+                    store.set_status(rec["id"], "transcribed")
                 return self._json({"ok": True, "segments": len(segs), "api_calls": 0,
                                    "local_only": True,
                                    "note": f"Transcribed locally: {len(segs)} segments. Unverified machine transcript."})
