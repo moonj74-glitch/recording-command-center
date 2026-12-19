@@ -7,7 +7,8 @@
     py -m rcc backup --db recordings.db --out C:\\...\\recordings-backup.db
 
 No cloud API is used. Phone access goes over LAN/Tailscale only when explicitly
-bound with a token. Transcription uses the local Whisper model. Vibe Computer Code.
+bound with a token. Transcription uses the local Whisper model from the
+installed local-tape-transcriber package. Vibe Computer Code.
 """
 from __future__ import annotations
 
@@ -16,9 +17,7 @@ import json
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "local-tape-transcriber"))
-
-import transcriber as t  # approved-path rules
+import transcriber as t  # installed shared package (local-tape-transcriber)
 
 from . import __version__
 from .storage import Store, sha256_file
@@ -69,6 +68,13 @@ def main(argv=None) -> int:
         except ValueError as exc:
             p.error(str(exc))
     store = _store(a)
+    if not getattr(store, "init_complete", True):
+        # Another process holds a write lock past the busy window; the store
+        # opened degraded. Refuse concisely instead of failing per command.
+        print(f"rcc: {store.path}: database initialization incomplete because another "
+              "process holds a write lock; retry shortly", file=sys.stderr)
+        store.close()
+        return 1
 
     if a.cmd == "stats":
         print(json.dumps(store.stats(), indent=2))
@@ -111,7 +117,8 @@ def main(argv=None) -> int:
         if a.run:
             from .transcribe import model_ready, transcribe_file
             if not model_ready():
-                t.fail("Local Whisper model is missing (expected under local-tape-transcriber/models).")
+                t.fail(f"Local Whisper model is missing (expected at {t.MODEL}; set "
+                       "LOCAL_TAPE_TRANSCRIBER_MODEL to point at a model directory).")
             segs = transcribe_file(audio)
             store.replace_segments(rec["id"], segs)
             store.set_status(rec["id"], "transcribed")
@@ -121,7 +128,14 @@ def main(argv=None) -> int:
         from .server import make_server
         uploads = Path(a.uploads) if a.uploads else store.path.parent / "uploads"
         token = None if a.token is not None and not a.token.strip() else a.token
-        srv = make_server(store, uploads, host=a.host, port=a.port, token=token, threads=a.threads)
+        try:
+            srv = make_server(store, uploads, host=a.host, port=a.port, token=token, threads=a.threads)
+        except (RuntimeError, OSError) as exc:
+            # Expected refusals — a second portal on one database, or a port
+            # already bound — are concise CLI errors, never tracebacks.
+            print(f"rcc serve: cannot start: {exc}", file=sys.stderr)
+            store.close()
+            return 1
         print(f"Recording Command Center v{__version__} on http://{a.host}:{a.port} "
               f"(db {store.path}, uploads {uploads}, token {'set' if token else 'OFF — localhost only'})")
         print("No cloud API is used. Ctrl+C to stop.")

@@ -6,8 +6,35 @@ not call a cloud transcription API and does not require an account. Audio and
 transcripts stay on this computer unless you explicitly expose the portal to
 authenticated LAN/Tailscale clients.
 
-Transcription uses the shared `local-tape-transcriber` checkout and its local
-model files. No model download is performed by RCC.
+Transcription uses the shared `local-tape-transcriber` package (installed from
+its local checkout) and its local model files. No model download is performed by
+RCC.
+
+## Install
+
+Install the shared local package first, then RCC's requirements. Run both from
+this folder with the two checkouts side by side (`.../api-programs/recording-command-center`
+and `.../api-programs/local-tape-transcriber`); the shared package is private and
+is not published to any package index:
+
+```
+py -m pip install ../local-tape-transcriber
+py -m pip install -r requirements.txt
+```
+
+`requirements.txt` also declares the shared package as a direct local
+requirement (`local-tape-transcriber @ file:../local-tape-transcriber`, resolved
+relative to the folder you run pip from), so the second command alone installs
+everything when the layout above is preserved.
+
+The shared package reads three optional environment variables:
+
+- `LOCAL_TAPE_TRANSCRIBER_ROOT` — root that approved paths must stay under
+  (default `C:\Users\jason`);
+- `LOCAL_TAPE_TRANSCRIBER_MODEL` — Faster Whisper model directory
+  (default `<installed package>/models/small.en`);
+- `LOCAL_TAPE_TRANSCRIBER_FFMPEG_BIN` — directory containing `ffmpeg.exe` /
+  `ffprobe.exe` used for probing and audio decoding.
 
 ## Use
 
@@ -30,7 +57,10 @@ attribute; use loopback or a correctly secured TLS proxy rather than exposing
 plain HTTP to untrusted networks. The portal removes the bootstrap token from
 its visible URL and uses that cookie for API, audio, and export requests. RCC
 does not log the token. Browser-origin POSTs and every cookie-authenticated POST
-must be same-origin; cross-origin POSTs are refused.
+must be same-origin; cross-origin POSTs are refused. Expected startup refusals
+(a second portal on one database, a port already bound, a database whose
+initialization is blocked by another writer) are reported as concise CLI errors
+with a nonzero exit code, never as tracebacks.
 
 ## Implemented behavior
 
@@ -48,17 +78,26 @@ must be same-origin; cross-origin POSTs are refused.
   `queue_error`. Poll `GET /api/recordings/<id>/transcribe`, or inspect the queue
   fields in recording GET/list responses. Jobs are not automatically retried.
   One active portal may own a database: an OS-released lock refuses a second
-  portal, and a failed bind never rewrites job state. Shutdown is cooperative;
-  an active Python transcriber cannot be killed and may outlive the wait.
+  portal, and a failed bind never rewrites job state. Lock identity uses the
+  canonical resolved database path (path variants cannot bypass it); on Windows
+  the mutex uses the cross-session `Global\` namespace when permitted, falling
+  back to session-local `Local\` only when access is denied. Shutdown is
+  cooperative; an active Python transcriber cannot be killed and may outlive the
+  wait.
 - **Speakers:** manual labels are authoritative and are preserved one-to-one
   across nearby re-transcribed segments (within 0.5 seconds). If new segmentation
   cannot preserve every manual label, replacement fails and leaves the existing
   transcript unchanged. Machine output never overrides a manual or intentionally
   cleared manual label.
 - **Search:** FTS5 supports ANDed keywords and double-quoted phrases. The index
-  is rebuilt only when missing or not marked ready, not on every open. Literal
-  LIKE fallback is used when SQLite lacks FTS5 or a concurrent writer temporarily
-  locks initialization. Transcript replacement keeps the index synchronized.
+  is rebuilt only when missing or not marked ready, not on every open. FTS5
+  capability is probed directly on a scratch connection — never inferred from
+  the index marker — and any MATCH failure fails closed to the literal LIKE
+  fallback. If a concurrent writer locks initialization, opening retries within
+  a configurable busy window (`Store(path, timeout=seconds)`): when only FTS
+  setup is blocked the store stays fully usable on LIKE; when schema setup is
+  still blocked the store opens degraded and refuses operations with a clear
+  error until reopened. Genuine corruption is never swallowed.
 - **Portal:** recording list, upload, clickable transcript timestamps, streamed
   full/range audio playback, and SRT/TXT/DOCX export buttons. Single byte ranges
   return 206; invalid, multiple, or unsatisfiable ranges return 416. POST
@@ -69,11 +108,14 @@ must be same-origin; cross-origin POSTs are refused.
 
 ## Dependencies
 
-`requirements.txt` lists direct runtime imports. The Faster Whisper package and
-model are only needed for actual transcription; tests use controllable fakes and
-synthetic audio. `requirements-dev.txt` adds pytest and the optional real-browser
-boot test dependency. DOCX export uses `python-docx`; SRT and TXT use the standard
-library.
+`requirements.txt` lists direct runtime imports, including the shared
+`local-tape-transcriber` package as a direct local requirement (install it
+first; see Install). The Faster Whisper package and model are only needed for
+actual transcription; tests use controllable fakes and synthetic audio.
+`requirements-dev.txt` adds pytest and the optional real-browser boot test
+dependency. DOCX export uses `python-docx`; SRT and TXT use the standard
+library. The test suite imports the installed shared package (`import
+transcriber`), so install it before running tests.
 
 ## Status and limits
 

@@ -8,6 +8,7 @@ import os
 import re
 import sqlite3
 import threading
+import time
 from pathlib import Path
 
 SCHEMA = """
@@ -124,6 +125,31 @@ def _fts5_unavailable(exc: sqlite3.OperationalError) -> bool:
     return "fts5" in message and "no such module" in message
 
 
+def _is_lock_error(exc: sqlite3.OperationalError) -> bool:
+    message = str(exc).lower()
+    return "locked" in message or "busy" in message
+
+
+def _fts5_supported() -> bool:
+    """Probe FTS5 module availability on a scratch in-memory connection.
+
+    Deliberately independent of the target database, its rcc_meta marker, and
+    its lock state, so a ready-marker can never mask a build without FTS5.
+    Uses its own connection so the probe never writes to or locks the real
+    database. Vibe Computer Code.
+    """
+    probe = sqlite3.connect(":memory:")
+    try:
+        probe.execute("CREATE VIRTUAL TABLE rcc_fts5_probe USING fts5(x)")
+    except sqlite3.OperationalError as exc:
+        if _fts5_unavailable(exc):
+            return False
+        raise
+    finally:
+        probe.close()
+    return True
+
+
 def _fts_query(q: str):
     """Turn literal keywords or a quoted phrase into safe FTS syntax. Vibe Computer Code."""
     stripped = q.strip()
@@ -137,22 +163,79 @@ def _fts_query(q: str):
     return " AND ".join(f'"{token}"' for token in tokens)
 
 
+# Methods that remain callable on a degraded (not fully initialized) store.
+DEGRADED_METHODS = frozenset({"close"})
+
+
 def _synchronized(method):
     """Serialize access to one Store connection (Vibe Computer Code)."""
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
         with self._lock:
+            if not self.init_complete and method.__name__ not in DEGRADED_METHODS:
+                raise RuntimeError(
+                    "database initialization is incomplete because another process "
+                    "holds a write lock on this database; close it and retry shortly")
             return method(self, *args, **kwargs)
     return wrapper
 
 
 class Store:
-    def __init__(self, db_path):
+    def __init__(self, db_path, timeout: float = 30.0):
         self._lock = threading.RLock()
         self.path = Path(db_path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(self.path), check_same_thread=False, timeout=30.0)
+        self.db = sqlite3.connect(str(self.path), check_same_thread=False, timeout=timeout)
         self.db.row_factory = sqlite3.Row
+        self.fts5_available = False
+        self.init_complete = False
+        self._schema_ready = False
+        self._initialize_with_busy_tolerance(float(timeout))
+        self.db.commit()
+
+    def _initialize_with_busy_tolerance(self, window: float) -> None:
+        """Run schema, migration, and FTS setup with locked/busy tolerance.
+
+        A concurrent writer must not hang or crash the open: locked/busy errors
+        are retried until the configurable busy window (seconds) elapses. If the
+        schema stage is still blocked then, the store opens degraded
+        (init_complete False) so a later open can finish setup; if only FTS
+        setup is blocked, the store stays fully usable with the literal LIKE
+        fallback. Any other OperationalError — genuine corruption or I/O
+        failure — is raised unchanged, never swallowed. Vibe Computer Code.
+        """
+        deadline = time.monotonic() + max(window, 0.0)
+        # Short per-attempt busy timeout keeps each retry responsive while the
+        # window above bounds the total wait. Verified on CPython 3.15 that
+        # PRAGMA busy_timeout overrides the connect() timeout; on builds where
+        # it does not, each attempt simply waits the full connect timeout.
+        attempt_ms = int(min(max(window, 0.05), 0.25) * 1000)
+        try:
+            while True:
+                try:
+                    self.db.execute(f"PRAGMA busy_timeout={attempt_ms}")
+                    self._initialize()
+                    self.init_complete = True
+                    return
+                except sqlite3.OperationalError as exc:
+                    self.db.rollback()
+                    if not _is_lock_error(exc):
+                        raise
+                    if time.monotonic() >= deadline:
+                        self.fts5_available = False
+                        # Schema done but FTS blocked: keep every method usable
+                        # on the LIKE fallback; the next open finishes FTS.
+                        # Schema itself blocked: open degraded instead of
+                        # hanging 30s and crashing with a raw OperationalError.
+                        self.init_complete = self._schema_ready
+                        return
+                    time.sleep(min(0.05, max(deadline - time.monotonic(), 0.0)))
+        finally:
+            self.db.execute(f"PRAGMA busy_timeout={int(max(window, 0.0) * 1000)}")
+
+    def _initialize(self) -> None:
+        """Create/migrate the schema, then set up FTS when the build supports it."""
+        self.fts5_available = False
         self.db.executescript(SCHEMA)
         for table, migrations in MIGRATIONS.items():
             cols = {r["name"] for r in self.db.execute(f"PRAGMA table_info({table})")}
@@ -163,23 +246,26 @@ class Store:
                     if table == "segments" and col == "speaker_manual":
                         self.db.execute(
                             "UPDATE segments SET speaker_manual=1 WHERE speaker IS NOT NULL")
+        self._schema_ready = True
+        # FTS capability is probed directly, never inferred from the rcc_meta
+        # marker, so an FTS5-less build always fails closed to LIKE search.
+        if not _fts5_supported():
+            try:
+                self.db.executescript(FTS_TRIGGER_CLEANUP)
+            except sqlite3.OperationalError as exc:
+                if not _is_lock_error(exc):
+                    raise
+            return
         try:
             _create_fts(self.db)
         except sqlite3.OperationalError as exc:
-            message = str(exc).lower()
-            if "locked" in message or "busy" in message:
-                # A concurrent writer must not crash search/stats/export. Literal
-                # LIKE remains available; the next open can finish FTS setup.
-                self.db.rollback()
-                self.fts5_available = False
-            elif _fts5_unavailable(exc):
+            if _fts5_unavailable(exc) and not _is_lock_error(exc):
+                # Defensive: the probe passed but the module vanished.
                 self.fts5_available = False
                 self.db.executescript(FTS_TRIGGER_CLEANUP)
-            else:
-                raise
-        else:
-            self.fts5_available = True
-        self.db.commit()
+                return
+            raise
+        self.fts5_available = True
 
     @_synchronized
     def close(self):
@@ -376,22 +462,33 @@ class Store:
             expression = _fts_query(q)
             if expression is None:
                 return []
-            rows = self.db.execute(
-                "SELECT s.start, s.end, s.text, s.speaker, r.id AS recording_id, r.filename"
-                " FROM segments_fts JOIN segments s ON s.id=segments_fts.rowid"
-                " JOIN recordings r ON r.id=s.recording_id"
-                " WHERE segments_fts MATCH ?"
-                " ORDER BY r.created DESC, s.start LIMIT ?",
-                (expression, limit)).fetchall()
-        else:
-            stripped = q.strip()
-            if len(stripped) >= 2 and stripped[0] == stripped[-1] == '"':
-                stripped = stripped[1:-1]
-            rows = self.db.execute(
-                "SELECT s.start, s.end, s.text, s.speaker, r.id AS recording_id, r.filename"
-                " FROM segments s JOIN recordings r ON r.id=s.recording_id"
-                " WHERE s.text LIKE ? ESCAPE '\\' ORDER BY r.created DESC, s.start LIMIT ?",
-                (_like(stripped), limit)).fetchall()
+            try:
+                rows = self.db.execute(
+                    "SELECT s.start, s.end, s.text, s.speaker, r.id AS recording_id, r.filename"
+                    " FROM segments_fts JOIN segments s ON s.id=segments_fts.rowid"
+                    " JOIN recordings r ON r.id=s.recording_id"
+                    " WHERE segments_fts MATCH ?"
+                    " ORDER BY r.created DESC, s.start LIMIT ?",
+                    (expression, limit)).fetchall()
+            except sqlite3.OperationalError as exc:
+                if not _fts5_unavailable(exc):
+                    raise
+                # Fail closed: an SQLite build without FTS5 must never crash
+                # search, even if capability detection was wrong or stale.
+                self.fts5_available = False
+                return self._like_search(q, limit)
+            return [dict(r) for r in rows]
+        return self._like_search(q, limit)
+
+    def _like_search(self, q: str, limit: int) -> list[dict]:
+        stripped = q.strip()
+        if len(stripped) >= 2 and stripped[0] == stripped[-1] == '"':
+            stripped = stripped[1:-1]
+        rows = self.db.execute(
+            "SELECT s.start, s.end, s.text, s.speaker, r.id AS recording_id, r.filename"
+            " FROM segments s JOIN recordings r ON r.id=s.recording_id"
+            " WHERE s.text LIKE ? ESCAPE '\\' ORDER BY r.created DESC, s.start LIMIT ?",
+            (_like(stripped), limit)).fetchall()
         return [dict(r) for r in rows]
 
     @_synchronized

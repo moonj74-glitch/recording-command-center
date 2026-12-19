@@ -1,15 +1,13 @@
-"""Local transcription via the shared Faster Whisper model (same install as
-local-tape-transcriber / lyric-timer). No API, no network, local files only.
-The heavy import happens inside the function so tests can run without the model.
+"""Local transcription via the shared Faster Whisper model (installed
+local-tape-transcriber package, same install as lyric-timer). No API, no
+network, local files only. The heavy import happens inside the function so
+tests can run without the model.
 """
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "local-tape-transcriber"))
-
-import transcriber as t  # approved-path rules, audio reading, model location
+import transcriber as t  # installed shared package: approved paths, audio, model
 
 
 def model_ready() -> bool:
