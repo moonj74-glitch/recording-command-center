@@ -1,8 +1,8 @@
 """Regressions for the B8 adversarial-review residual findings. Vibe Computer Code.
 
 DO NOT KNOW items this Windows host cannot probe live:
-- Cross-session Windows mutex contention (Global\\ vs Local\\ namespaces) —
-  only same-session and simulated-namespace behavior is tested here.
+- Cross-session Windows Global\\ mutex contention — only same-session and
+  simulated-access-denied behavior is tested here; Local\\ fallback is removed.
 - Live POSIX flock behavior — fcntl is unavailable on Windows; only the
   canonical lock-file path computation is tested.
 - A real SQLite build without FTS5 — this host's SQLite has FTS5, so the
@@ -88,6 +88,8 @@ def test_legacy_db_with_held_write_lock_opens_degraded_without_30s_hang(tmp_path
                 store.search("porch")
             with pytest.raises(RuntimeError, match="initialization is incomplete"):
                 store.list_recordings()
+            with pytest.raises(RuntimeError, match="initialization is incomplete"):
+                store._like_search("porch", 50)
         finally:
             store.close()  # close stays available on a degraded store
     finally:
@@ -273,9 +275,9 @@ def test_second_lock_for_same_database_is_refused_even_via_path_variant(tmp_path
     first = DatabaseLock(db).acquire()
     try:
         assert first._name is not None and first._name.endswith(first._base)
-        # Which namespace is used depends on SeCreateGlobalPrivilege; live
-        # cross-session contention is DO NOT KNOW on this single-session host.
-        assert first._name.split("\\")[0] in ("Global", "Local")
+        # Every RCC portal uses Global\\ or refuses startup; live cross-session
+        # contention is DO NOT KNOW on this single-session host.
+        assert first._name.startswith("Global\\")
         variant = str(db).upper() if os.name == "nt" else str(db)
         with pytest.raises(RuntimeError, match="already open"):
             DatabaseLock(variant).acquire()
@@ -288,26 +290,20 @@ def test_second_lock_for_same_database_is_refused_even_via_path_variant(tmp_path
     again.release()
 
 
-def test_global_mutex_falls_back_to_local_only_on_access_denied(tmp_path, monkeypatch):
+def test_global_mutex_access_denied_fails_closed_without_local_fallback(tmp_path, monkeypatch):
     calls = []
 
     def fake_create(name):
         calls.append(name)
-        if name.startswith("Global\\"):
-            return None, dlock.ERROR_ACCESS_DENIED
-        return 12345, 0
+        return None, dlock.ERROR_ACCESS_DENIED
 
-    closed = []
     monkeypatch.setattr(dlock, "_create_mutex", fake_create)
-    monkeypatch.setattr(dlock, "_close_handle", lambda h: closed.append(h))
-    lock = DatabaseLock(tmp_path / "db.sqlite").acquire()
-    try:
-        assert calls[0].startswith("Global\\")
-        assert calls[1].startswith("Local\\")
-        assert lock._name == calls[1] and lock._name.startswith("Local\\")
-    finally:
-        lock.release()
-    assert closed == [12345]
+    lock = DatabaseLock(tmp_path / "db.sqlite")
+    with pytest.raises(OSError):
+        lock.acquire()
+    assert len(calls) == 1 and calls[0].startswith("Global\\")
+    assert not any(name.startswith("Local\\") for name in calls)
+    assert lock._handle is None and lock._name is None
 
 
 def test_global_mutex_success_uses_global_namespace(tmp_path, monkeypatch):

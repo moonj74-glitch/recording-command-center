@@ -480,6 +480,7 @@ class Store:
             return [dict(r) for r in rows]
         return self._like_search(q, limit)
 
+    @_synchronized
     def _like_search(self, q: str, limit: int) -> list[dict]:
         stripped = q.strip()
         if len(stripped) >= 2 and stripped[0] == stripped[-1] == '"':

@@ -83,8 +83,9 @@ with a nonzero exit code, never as tracebacks.
   One active portal may own a database: an OS-released lock refuses a second
   portal, and a failed bind never rewrites job state. Lock identity uses the
   canonical resolved database path (path variants cannot bypass it); on Windows
-  the mutex uses the cross-session `Global\` namespace when permitted, falling
-  back to session-local `Local\` only when access is denied. Shutdown is
+  every portal must use the cross-session `Global\` namespace. If that mutex
+  cannot be created, startup fails closed; RCC never falls back to a mixed
+  Global/Local namespace lock. Shutdown is
   cooperative; an active Python transcriber cannot be killed and may outlive the
   wait.
 - **Speakers:** manual labels are authoritative and are preserved one-to-one

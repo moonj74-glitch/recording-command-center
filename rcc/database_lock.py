@@ -3,10 +3,9 @@
 The lock is released by the OS on process exit, so a crash does not leave a
 stale userspace lock file. Lock identity uses the canonical resolved database
 path, so path variants (relative parts, "..", symlinks, case) cannot bypass
-the single-portal guarantee. On Windows the mutex is created in the
-cross-session Global\\ namespace when the process may create global objects,
-falling back to the session-local Local\\ namespace only when access is
-denied. Author: Vibe Computer Code.
+the single-portal guarantee. On Windows every portal must use the cross-session
+Global\\ namespace; if it cannot be created, startup fails closed rather than
+mixing Global and session-local Local locks. Author: Vibe Computer Code.
 """
 from __future__ import annotations
 
@@ -80,28 +79,19 @@ class DatabaseLock:
     def _acquire_windows(self):
         import ctypes
 
-        # Global\ is visible across sessions, so portals in different sessions
-        # still contend. Creating global objects requires the
-        # SeCreateGlobalPrivilege right; only when access is denied do we fall
-        # back to the session-local Local\ namespace, which still guarantees
-        # one portal per session. Limitation (documented): a process that must
-        # use Local\ and one that uses Global\ do not see each other; in
-        # practice every RCC portal runs as the same user in one session.
-        # Live cross-session behavior is DO NOT KNOW on a single-session host.
-        handle = None
-        error = 0
-        namespace = None
-        for prefix, may_fall_back in (("Global\\", True), ("Local\\", False)):
-            handle, error = _create_mutex(prefix + self._base)
-            if handle:
-                namespace = prefix
-                break
-            if error != ERROR_ACCESS_DENIED or not may_fall_back:
-                raise ctypes.WinError(error)
+        # Every RCC portal uses one namespace. Falling back to Local\ could let
+        # a Global\ portal and a Local\ portal own the same DB simultaneously,
+        # so access denied is a startup refusal, not a weaker-lock fallback.
+        # Vibe Computer Code, 2026-12-18. Live cross-session contention remains
+        # DO NOT KNOW on this single-session host.
+        name = "Global\\" + self._base
+        handle, error = _create_mutex(name)
+        if not handle:
+            raise ctypes.WinError(error)
         if error == ERROR_ALREADY_EXISTS:
             _close_handle(handle)
             raise RuntimeError("this database is already open in another RCC server")
-        self._name = namespace + self._base
+        self._name = name
         self._handle = (handle, _close_handle)
 
     def _acquire_posix(self):
