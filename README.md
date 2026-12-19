@@ -24,7 +24,10 @@ The requirements install both private local packages in editable mode; neither
 is published to a package index. RCC also has `pyproject.toml` metadata and an
 `rcc` console command. Its shared dependency is declared as
 `local-tape-transcriber==0.1.0`, so an offline wheel install must provide that
-wheel alongside RCC rather than expecting a package index.
+wheel alongside RCC rather than expecting a package index. The base wheel keeps
+real Whisper and DOCX support in the `runtime` extra; install `.[runtime]` (or
+the requirements file above) for full runtime use. Synthetic tests need neither
+heavy dependency and do not run a real model.
 
 The shared package reads three optional environment variables:
 
