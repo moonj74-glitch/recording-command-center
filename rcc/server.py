@@ -7,8 +7,11 @@ Authorization: Bearer <token>. Audio and transcripts never leave this machine.
 from __future__ import annotations
 
 import json
+import os
 import re
+import tempfile
 import threading
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
@@ -40,7 +43,7 @@ async function load(){ const rs = await j('/api/recordings'); list.innerHTML = r
   <button onclick=play(${r.id})>open</button>
   <button onclick=tr(${r.id})>transcribe</button></div>`).join(''); }
 async function play(id){ const d = await j('/api/recordings/'+id);
- segs.innerHTML = '<audio controls src="/api/recordings/'+id+'/audio'+(T?'?token='+T:''')+'"></audio>\\n' +
+ segs.innerHTML = '<audio controls src="/api/recordings/'+id+'/audio'+(T?'?token='+T:'')+'"></audio>\\n' +
   d.segments.map(s => `<a class=ts data-t=${s.start} title="double-click to label speaker">[${s.start.toFixed(1)}]</a> ${(s.speaker?esc(s.speaker)+': ':'')}${esc(s.text)}`).join('\\n');
  document.querySelectorAll('a.ts').forEach((a, i) => { a.onclick = () => {
    const au = document.querySelector('audio'); au.currentTime = +a.dataset.t; au.play(); };
@@ -62,6 +65,41 @@ async function upload(){ const f = document.getElementById('f').files[0]; if(!f)
  msg.textContent = 'uploaded'; load(); }
 load();
 </script>"""
+
+
+def publish_upload(uploads: Path, body: bytes, extension: str):
+    """Write and fsync a temporary file, then exclusively publish a complete file.
+
+    The returned path always has a unique internal name. A hard link publishes
+    the already-complete temporary inode without replacing any existing path.
+    The caller owns the returned file after publication; this function only
+    removes its own temporary name.
+    """
+    uploads = Path(uploads)
+    uploads.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=".upload-", suffix=".tmp", dir=uploads)
+    temp = Path(temp_name)
+    published = None
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(body)
+            fh.flush()
+            os.fsync(fh.fileno())
+        digest = sha256_file(temp)
+        for _ in range(100):
+            dest = uploads / f"{uuid.uuid4().hex}{extension}"
+            try:
+                os.link(temp, dest)
+            except FileExistsError:
+                continue
+            published = dest
+            break
+        if published is None:
+            raise RuntimeError("could not allocate a unique upload path")
+        return published, digest
+    finally:
+        # Never remove `published`: after a database error it is recovery evidence.
+        temp.unlink(missing_ok=True)
 
 
 def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
@@ -158,14 +196,15 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
                 if ext not in AUDIO_EXTS:
                     return self._json({"error": "unsupported audio extension"}, 400)
                 with db_lock:
-                    dest = uploads / name
-                    if dest.exists():
-                        dest = uploads / f"{Path(name).stem}-{len(body)}{ext}"
-                    dest.write_bytes(body)
+                    dest, digest = publish_upload(uploads, body, ext)
                     try:
-                        rec = store.add_recording(dest.name, dest, sha256_file(dest))
+                        # Keep the sanitized user name for display/export; only
+                        # the internal path is unique and collision-resistant.
+                        rec = store.add_recording(name, dest, digest)
                     except ValueError as e:
-                        return self._json({"error": str(e)}, 409)
+                        # Do not delete the published file: a concurrent owner
+                        # may have registered it. Leave manual-recovery evidence.
+                        return self._json({"error": str(e), "unregistered_file": str(dest)}, 409)
                 return self._json({"ok": True, "recording": rec})
             m = re.fullmatch(r"/api/recordings/(\d+)/speaker", u.path)
             if m:

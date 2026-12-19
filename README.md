@@ -21,16 +21,24 @@ py -m rcc stats --db C:\...\recordings.db
 ```
 
 `watch` polls an inbox folder (e.g. a PLAUD-cloud-synced export folder) and
-registers every new audio file by hash; with `--run` it also transcribes them
-locally. `--once` does a single pass (cron-friendly). Nothing is ever uploaded.
+registers new audio by hash only after its size and mtime are unchanged across
+two polls. With `--run` it also transcribes locally. `--once` takes a second
+pass after one interval when files are pending, so stability is still required.
+Per-file errors go to stderr without stopping other files. Failed transcription
+is marked `error` and is not blindly retried. Changed bytes at an existing path
+are marked `changed` and appended to hash history; the original hash, segments,
+and speaker labels are preserved for manual review. Nothing is ever uploaded.
 
 - `serve` starts the portal: list recordings, upload audio from the phone
   browser, search transcripts, play audio with clickable timestamps, and
   transcribe on local CPU (preview first; `run=1` spends nothing but CPU).
 - If `--token` is set, every request must carry it (`?token=` or
   `Authorization: Bearer`). Omit it only on localhost.
-- Uploaded files land in `<db dir>/uploads`; the SQLite DB holds metadata,
-  hashes and transcript segments.
+- Uploaded files land in `<db dir>/uploads` under unique internal names while
+  the original sanitized filename remains the display/export name. Uploads are
+  fsynced to a temporary file and exclusively published without replacing an
+  existing path. The SQLite DB holds metadata, hashes, hash history, and
+  transcript segments.
 
 ## Status
 

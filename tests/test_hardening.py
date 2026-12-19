@@ -64,5 +64,33 @@ def test_duplicate_upload_conflict_or_new_row(env):
     store, port = env
     req(port, "POST", "/api/upload?name=a.wav", body=b"RIFF 1")
     status, data = req(port, "POST", "/api/upload?name=a.wav", body=b"RIFF 22")
-    assert status == 200  # same name -> suffixed new file, new row
+    assert status == 200  # same display name -> unique internal path, new row
     assert len(store.list_recordings()) == 2
+
+
+def test_same_name_same_size_uploads_never_overwrite(env):
+    store, port = env
+    uploads = store.path.parent / "up"
+    uploads.mkdir(exist_ok=True)
+    sentinel = uploads / "a.wav"
+    sentinel.write_bytes(b"ORIGINAL")
+    payloads = [b"RIFF 1", b"RIFF 2", b"RIFF 3"]  # identical names and lengths
+
+    ids = []
+    for payload in payloads:
+        status, data = req(port, "POST", "/api/upload?name=a.wav", body=payload)
+        assert status == 200, data
+        ids.append(json.loads(data)["recording"]["id"])
+
+    records = [store.get(rid) for rid in ids]
+    paths = [__import__("pathlib").Path(r["path"]) for r in records]
+    assert len(set(paths)) == 3
+    assert sentinel not in paths
+    assert sentinel.read_bytes() == b"ORIGINAL"
+    assert {p.read_bytes() for p in paths} == set(payloads)
+    assert {r["filename"] for r in records} == {"a.wav"}
+    assert list(uploads.glob(".upload-*.tmp")) == []
+
+    for rid, payload in zip(ids, payloads):
+        status, data = req(port, "GET", f"/api/recordings/{rid}/audio")
+        assert status == 200 and data == payload

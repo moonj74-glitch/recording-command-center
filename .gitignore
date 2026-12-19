@@ -1,0 +1,11 @@
+# Vibe Computer Code, 2026-12-18: local runtime state and credentials never belong in git.
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.env
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+uploads/

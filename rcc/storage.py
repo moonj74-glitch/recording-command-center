@@ -25,6 +25,18 @@ CREATE TABLE IF NOT EXISTS segments (
   speaker TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_segments_rec ON segments(recording_id);
+CREATE TABLE IF NOT EXISTS recording_hash_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  recording_id INTEGER NOT NULL REFERENCES recordings(id),
+  path TEXT NOT NULL,
+  previous_sha256 TEXT,
+  sha256 TEXT NOT NULL,
+  size INTEGER,
+  mtime_ns INTEGER,
+  kind TEXT NOT NULL,
+  detected TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_hash_history_path ON recording_hash_history(path, id);
 """
 
 MIGRATIONS = ["ALTER TABLE segments ADD COLUMN speaker TEXT"]
@@ -74,6 +86,32 @@ class Store:
     def get_recording_by_path(self, path: str) -> dict:
         row = self.db.execute("SELECT * FROM recordings WHERE path=?", (str(path),)).fetchone()
         return dict(row) if row else None
+
+    def latest_hash_observation(self, path) -> dict:
+        row = self.db.execute(
+            "SELECT * FROM recording_hash_history WHERE path=? ORDER BY id DESC LIMIT 1",
+            (str(path),)).fetchone()
+        return dict(row) if row else None
+
+    def add_hash_observation(self, recording_id: int, path, sha256: str, *,
+                             previous_sha256: str = None, size: int = None,
+                             mtime_ns: int = None, kind: str = "observed") -> dict:
+        p = str(path)
+        cur = self.db.execute(
+            "INSERT INTO recording_hash_history "
+            "(recording_id, path, previous_sha256, sha256, size, mtime_ns, kind, detected) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (recording_id, p, previous_sha256, sha256, size, mtime_ns, kind,
+             dt.datetime.now().isoformat(timespec="seconds")))
+        self.db.commit()
+        row = self.db.execute("SELECT * FROM recording_hash_history WHERE id=?",
+                              (cur.lastrowid,)).fetchone()
+        return dict(row)
+
+    def hash_history(self, recording_id: int) -> list[dict]:
+        return [dict(r) for r in self.db.execute(
+            "SELECT * FROM recording_hash_history WHERE recording_id=? ORDER BY id",
+            (recording_id,))]
 
     def find_by_sha(self, sha256: str) -> dict:
         row = self.db.execute(
