@@ -1,28 +1,107 @@
 """Private web portal for Recording Command Center. Stdlib only.
 
 Binds localhost by default; use --host 0.0.0.0 with a token for phone access over
-LAN or Tailscale. If a token is set, every request needs ?token=... or
-Authorization: Bearer <token>. Audio and transcripts never leave this machine.
+LAN or Tailscale. If a token is set, every request needs ?token=...,
+Authorization: Bearer <token>, or the HTTP-only authentication cookie. No cloud
+API is used; LAN clients are served only when explicitly bound. Vibe Computer Code.
 """
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import re
+import ssl
 import tempfile
 import threading
 import uuid
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
 from .storage import Store, sha256_file
+from .transcription_queue import TranscriptionQueue
+from .database_lock import DatabaseLock
 from . import __version__
 
 AUDIO_EXTS = {".wav": "audio/wav", ".mp3": "audio/mpeg", ".m4a": "audio/mp4",
               ".ogg": "audio/ogg", ".flac": "audio/flac", ".webm": "audio/webm"}
 
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB per upload
+AUTH_COOKIE = "rcc_token"
+LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def is_localhost(host) -> bool:
+    """Return true only for explicitly supported loopback names (Vibe Computer Code)."""
+    return isinstance(host, str) and host.lower() in LOCAL_HOSTS
+
+
+def validate_bind_token(host, token) -> None:
+    """Refuse a non-loopback bind without a nonblank token (Vibe Computer Code)."""
+    if not is_localhost(host) and (not isinstance(token, str) or not token.strip()):
+        raise ValueError("a nonempty token is required when binding to a non-localhost host")
+
+
+def auth_cookie(token: str, *, secure: bool = False) -> str:
+    """Build the authentication Set-Cookie value without logging it (Vibe Computer Code)."""
+    cookie = SimpleCookie()
+    cookie[AUTH_COOKIE] = token
+    morsel = cookie[AUTH_COOKIE]
+    morsel["path"] = "/"
+    morsel["httponly"] = True
+    morsel["samesite"] = "Strict"
+    morsel["secure"] = bool(secure)
+    return morsel.OutputString()
+
+
+def _same_token(supplied: str, expected: str) -> bool:
+    return hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
+
+
+def download_filename(filename: str, extension: str) -> str:
+    """Return a header-safe ASCII download name; stored display text is unchanged."""
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", str(filename)).strip(" ._")
+    stem = stem[:120].strip(" ._") or "recording"
+    return f"{stem}.{extension}"
+
+
+def parse_byte_range(header, size: int):
+    """Parse one HTTP bytes range or raise ValueError (Vibe Computer Code)."""
+    if header is None:
+        return None
+    value = header.strip()
+    if not value.lower().startswith("bytes="):
+        raise ValueError("unsupported range unit")
+    spec = value[6:].strip()
+    if not spec or "," in spec:
+        raise ValueError("exactly one range is required")
+    first, separator, last = spec.partition("-")
+    first, last = first.strip(), last.strip()
+    if not separator:
+        raise ValueError("invalid range")
+    if not first:
+        if not last.isdigit():
+            raise ValueError("invalid suffix range")
+        suffix = int(last)
+        if suffix <= 0 or size <= 0:
+            raise ValueError("unsatisfiable suffix range")
+        return max(0, size - suffix), size - 1
+    if not first.isdigit() or (last and not last.isdigit()):
+        raise ValueError("invalid range bounds")
+    start = int(first)
+    if start >= size:
+        raise ValueError("unsatisfiable range")
+    if last:
+        end = int(last)
+        if end < start:
+            raise ValueError("invalid range bounds")
+        end = min(end, size - 1)
+    else:
+        end = size - 1
+    return start, end
+
 
 PAGE = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>Recording Command Center</title>
@@ -35,33 +114,37 @@ input,button{font:inherit} .rec{border:1px solid #ccc;border-radius:8px;padding:
 <input type=file id=f> <button onclick=upload()>Upload</button> <span id=msg></span></header>
 <div id=list></div><div id=segs></div>
 <script>
-const T = new URLSearchParams(location.search).get('token') || '';
-const j = (p) => fetch(p + (T ? (p.includes('?')?'&':'?') + 'token=' + T : '')).then(r => r.json());
+if (new URLSearchParams(location.search).has('token')) history.replaceState({}, '', location.pathname);
+const j = (p) => fetch(p).then(r => r.json());
 const esc = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function load(){ const rs = await j('/api/recordings'); list.innerHTML = rs.map(r =>
  `<div class=rec><b>${esc(r.filename)}</b> — ${esc(r.status)}${r.duration?' · '+r.duration.toFixed(0)+'s':''}
   <button onclick=play(${r.id})>open</button>
-  <button onclick=tr(${r.id})>transcribe</button></div>`).join(''); }
+  <button onclick=tr(${r.id})>transcribe</button>
+  <span>export:</span>
+  <button onclick="location.href='/api/recordings/${r.id}/export?fmt=srt'">SRT</button>
+  <button onclick="location.href='/api/recordings/${r.id}/export?fmt=txt'">TXT</button>
+  <button onclick="location.href='/api/recordings/${r.id}/export?fmt=docx'">DOCX</button></div>`).join(''); }
 async function play(id){ const d = await j('/api/recordings/'+id);
- segs.innerHTML = '<audio controls src="/api/recordings/'+id+'/audio'+(T?'?token='+T:'')+'"></audio>\\n' +
+ segs.innerHTML = '<audio controls src="/api/recordings/'+id+'/audio"></audio>\\n' +
   d.segments.map(s => `<a class=ts data-t=${s.start} title="double-click to label speaker">[${s.start.toFixed(1)}]</a> ${(s.speaker?esc(s.speaker)+': ':'')}${esc(s.text)}`).join('\\n');
  document.querySelectorAll('a.ts').forEach((a, i) => { a.onclick = () => {
    const au = document.querySelector('audio'); au.currentTime = +a.dataset.t; au.play(); };
    a.ondblclick = async () => { const name = prompt('Speaker for this line:', a.dataset.sp || '');
      if (name === null) return;
-     await fetch('/api/recordings/'+id+'/speaker'+(T?'?token='+T:''), {method:'POST',
+     await fetch('/api/recordings/'+id+'/speaker', {method:'POST',
        headers:{'Content-Type':'application/json'}, body: JSON.stringify({index: i, speaker: name})});
      play(id); }; a.dataset.sp = d.segments[i].speaker || ''; }); }
-async function tr(id){ msg.textContent = 'transcribing (local, may take a while)...';
- const r = await fetch('/api/recordings/'+id+'/transcribe?run=1'+(T?'&token='+T:''), {method:'POST'});
- msg.textContent = (await r.json()).note || 'done'; load(); }
+async function tr(id){ msg.textContent = 'queueing local transcription...';
+ const r = await fetch('/api/recordings/'+id+'/transcribe?run=1', {method:'POST'});
+ const d = await r.json(); msg.textContent = d.state ? 'transcription ' + d.state : (d.error || 'done'); load(); }
 async function search(){ const q = document.getElementById('q').value; if(!q) return load();
  const rs = await j('/api/search?q='+encodeURIComponent(q));
  segs.innerHTML = rs.map(s => `<div><b>${esc(s.filename)}</b> <a class=ts data-id=${s.recording_id} data-t=${s.start}>[${s.start.toFixed(1)}]</a> ${esc(s.text)}</div>`).join('');
  document.querySelectorAll('#segs a.ts').forEach(a => a.onclick = () => play(+a.dataset.id)); }
 async function upload(){ const f = document.getElementById('f').files[0]; if(!f) return;
  msg.textContent = 'uploading...';
- await fetch('/api/upload?name='+encodeURIComponent(f.name)+(T?'&token='+T:''), {method:'POST', body:f});
+ await fetch('/api/upload?name='+encodeURIComponent(f.name), {method:'POST', body:f});
  msg.textContent = 'uploaded'; load(); }
 load();
 </script>"""
@@ -102,26 +185,98 @@ def publish_upload(uploads: Path, body: bytes, extension: str):
         temp.unlink(missing_ok=True)
 
 
+class RCCServer(ThreadingHTTPServer):
+    """HTTP server that owns and stops its transcription worker (Vibe Computer Code)."""
+
+    daemon_threads = True
+
+    def __init__(self, address, handler, transcription_queue, database_lock):
+        self.transcription_queue = transcription_queue
+        self.database_lock = database_lock
+        super().__init__(address, handler)
+
+    def shutdown(self):
+        try:
+            super().shutdown()
+        finally:
+            try:
+                self.transcription_queue.stop()
+            finally:
+                self.database_lock.release()
+
+    def server_close(self):
+        try:
+            self.transcription_queue.stop()
+        finally:
+            try:
+                self.database_lock.release()
+            finally:
+                super().server_close()
+
+
 def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
                 token: str = None, transcriber=None, threads: int = 2):
+    validate_bind_token(host, token)
+    if token is not None and not token.strip():
+        token = None
     uploads = Path(uploads)
     uploads.mkdir(parents=True, exist_ok=True)
     transcriber = transcriber or (lambda p, t: __import__("rcc.transcribe", fromlist=["transcribe_file"]).transcribe_file(p, t))
     db_lock = threading.Lock()  # serialize SQLite writes across request threads
+    transcription_queue = TranscriptionQueue(store, transcriber, threads, db_lock)
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
 
         def _authorized(self, q):
-            return token is None or q.get("token", [None])[0] == token or \
-                self.headers.get("Authorization") == f"Bearer {token}"
+            self._cookie_auth = False
+            if token is None:
+                return True
+            query_token = q.get("token", [None])[0]
+            authorization = self.headers.get("Authorization", "")
+            bearer = authorization[7:] if authorization.startswith("Bearer ") else None
+            if any(value is not None and _same_token(value, token)
+                   for value in (query_token, bearer)):
+                self._set_auth_cookie = True
+                return True
+            raw_cookie = self.headers.get("Cookie")
+            if raw_cookie:
+                cookie = SimpleCookie()
+                try:
+                    cookie.load(raw_cookie)
+                except CookieError:
+                    return False
+                morsel = cookie.get(AUTH_COOKIE)
+                if morsel is not None and _same_token(morsel.value, token):
+                    self._cookie_auth = True
+                    return True
+            return False
 
-        def _json(self, obj, status=200):
+        def _same_origin(self, value):
+            if not value:
+                return False
+            try:
+                origin = urlparse(value)
+                return origin.scheme in ("http", "https") and \
+                    origin.netloc.lower() == self.headers.get("Host", "").lower()
+            except (TypeError, ValueError):
+                return False
+
+        def end_headers(self):
+            if getattr(self, "_set_auth_cookie", False):
+                secure = isinstance(self.connection, ssl.SSLSocket)
+                self.send_header("Set-Cookie", auth_cookie(token, secure=secure))
+                self._set_auth_cookie = False
+            super().end_headers()
+
+        def _json(self, obj, status=200, headers=None):
             body = json.dumps(obj).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
 
@@ -134,6 +289,34 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
+
+        def _audio(self, path: Path, ctype: str):
+            """Stream a full file or one bounded range (Vibe Computer Code)."""
+            with path.open("rb") as fh:
+                size = os.fstat(fh.fileno()).st_size
+                try:
+                    byte_range = parse_byte_range(self.headers.get("Range"), size)
+                except ValueError as exc:
+                    return self._json({"error": str(exc)}, 416, {
+                        "Content-Range": f"bytes */{size}", "Accept-Ranges": "bytes"})
+                status = 206 if byte_range is not None else 200
+                start, end = byte_range if byte_range is not None else (0, size - 1)
+                length = max(0, end - start + 1) if size else 0
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(length))
+                if status == 206:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                self.end_headers()
+                fh.seek(start)
+                remaining = length
+                while remaining:
+                    chunk = fh.read(min(64 * 1024, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
 
         def do_GET(self):
             u = urlparse(self.path)
@@ -153,6 +336,15 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
                     return self._json({"error": "not found"}, 404)
                 rec["segments"] = store.segments(rec["id"])
                 return self._json(rec)
+            m = re.fullmatch(r"/api/recordings/(\d+)/transcribe", u.path)
+            if m:
+                rec = store.get(int(m.group(1)))
+                if not rec:
+                    return self._json({"error": "not found"}, 404)
+                return self._json({
+                    "recording_id": rec["id"], "state": rec["queue_status"],
+                    "status": rec["status"], "error": rec["queue_error"],
+                    "queue_status": rec["queue_status"], "queue_error": rec["queue_error"]})
             m = re.fullmatch(r"/api/recordings/(\d+)/export", u.path)
             if m:
                 from .export import render, FORMATS
@@ -166,7 +358,7 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
                 self.send_response(200)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Disposition",
-                                  f'attachment; filename="{rec["filename"]}.{fmt}"')
+                                  f'attachment; filename="{download_filename(rec["filename"], fmt)}"')
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -176,9 +368,9 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
                 rec = store.get(int(m.group(1)))
                 if not rec or not Path(rec["path"]).exists():
                     return self._json({"error": "not found"}, 404)
-                data = Path(rec["path"]).read_bytes()
-                ctype = AUDIO_EXTS.get(Path(rec["path"]).suffix.lower(), "application/octet-stream")
-                return self._bytes(data, ctype)
+                path = Path(rec["path"])
+                ctype = AUDIO_EXTS.get(path.suffix.lower(), "application/octet-stream")
+                return self._audio(path, ctype)
             return self._json({"error": "unknown route"}, 404)
 
         def do_POST(self):
@@ -186,7 +378,17 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
             q = parse_qs(u.query)
             if not self._authorized(q):
                 return self._json({"error": "unauthorized"}, 401)
-            length = int(self.headers.get("Content-Length") or 0)
+            origin = self.headers.get("Origin") or self.headers.get("Referer")
+            if (origin or self._cookie_auth) and not self._same_origin(origin):
+                return self._json({"error": "cross-origin POST refused"}, 403)
+            raw_lengths = self.headers.get_all("Content-Length") or []
+            raw_length = raw_lengths[0].strip() if raw_lengths else "0"
+            if len(raw_lengths) > 1 or not raw_length.isdigit():
+                return self._json({"error": "invalid Content-Length"}, 400)
+            try:
+                length = int(raw_length)
+            except ValueError:
+                return self._json({"error": "invalid Content-Length"}, 400)
             if length > MAX_UPLOAD_BYTES:
                 return self._json({"error": f"upload too large (max {MAX_UPLOAD_BYTES // 2**30} GB)"}, 413)
             body = self.rfile.read(length) if length else b""
@@ -195,8 +397,9 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
                 ext = Path(name).suffix.lower()
                 if ext not in AUDIO_EXTS:
                     return self._json({"error": "unsupported audio extension"}, 400)
+                # Hashing/fsync can be slow; never hold the database/queue lock for it.
+                dest, digest = publish_upload(uploads, body, ext)
                 with db_lock:
-                    dest, digest = publish_upload(uploads, body, ext)
                     try:
                         # Keep the sanitized user name for display/export; only
                         # the internal path is unique and collision-resistant.
@@ -205,7 +408,10 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
                         # Do not delete the published file: a concurrent owner
                         # may have registered it. Leave manual-recovery evidence.
                         return self._json({"error": str(e), "unregistered_file": str(dest)}, 409)
-                return self._json({"ok": True, "recording": rec})
+                return self._json({
+                    "ok": True, "recording": rec,
+                    "duplicate": rec["status"] == "duplicate",
+                    "duplicate_of": rec["duplicate_of"]})
             m = re.fullmatch(r"/api/recordings/(\d+)/speaker", u.path)
             if m:
                 rec = store.get(int(m.group(1)))
@@ -228,25 +434,28 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
                     return self._json({"mode": "preview", "recording": rec["filename"],
                                        "api_calls": 0, "local_only": True,
                                        "note": "Preview only. POST with run=1 to transcribe on local CPU."})
-                from .transcribe import model_ready
-                if not model_ready():
-                    return self._json({"error": "local Whisper model not installed"}, 503)
-                with db_lock:
-                    old = store.segments(rec["id"])
-                segs = transcriber(Path(rec["path"]), threads)
-                # Keep speaker labels across a re-transcription: match by start
-                # time within half a second.
-                labels = {round(s["start"], 1): s.get("speaker") for s in old if s.get("speaker")}
-                for s in segs:
-                    near = min(labels, key=lambda t: abs(t - s["start"]), default=None)
-                    if near is not None and abs(near - s["start"]) <= 0.5:
-                        s["speaker"] = labels[near]
-                with db_lock:
-                    store.replace_segments(rec["id"], segs)
-                    store.set_status(rec["id"], "transcribed")
-                return self._json({"ok": True, "segments": len(segs), "api_calls": 0,
-                                   "local_only": True,
-                                   "note": f"Transcribed locally: {len(segs)} segments. Unverified machine transcript."})
+                if rec["status"] in ("duplicate", "changed"):
+                    return self._json({"error": f"transcription refused for {rec['status']} recording"}, 409)
+                try:
+                    queued, created = transcription_queue.enqueue(rec["id"])
+                except RuntimeError as exc:
+                    return self._json({"error": str(exc)}, 503)
+                return self._json({
+                    "ok": True, "queued": True, "already_queued": not created,
+                    "state": queued["queue_status"], "recording": queued,
+                    "api_calls": 0, "local_only": True}, 202)
             return self._json({"error": "unknown route"}, 404)
 
-    return ThreadingHTTPServer((host, port), H)
+    database_lock = DatabaseLock(store.path).acquire()
+    try:
+        server = RCCServer((host, port), H, transcription_queue, database_lock)
+    except Exception:
+        # The worker was never started: a failed bind must not rewrite job state.
+        database_lock.release()
+        raise
+    try:
+        transcription_queue.start()
+    except Exception:
+        server.server_close()
+        raise
+    return server

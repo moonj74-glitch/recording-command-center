@@ -32,6 +32,7 @@ def test_watch_once_registers_and_transcribes_after_stable_poll(tmp_path):
     assert scan_inbox(store, inbox, transcriber=fake, transcribe=True, pending=pending) == 1
     recs = {r["filename"]: r for r in store.list_recordings()}
     assert recs["rec1-copy.wav"]["status"] == "duplicate"
+    assert recs["rec1-copy.wav"]["duplicate_of"] == recs["rec1.wav"]["id"]
     store.close()
 
 

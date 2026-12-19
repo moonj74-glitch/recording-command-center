@@ -107,14 +107,9 @@ def scan_inbox(store: Store, inbox: Path, transcriber=None, transcribe: bool = F
 
             existing = store.get_recording_by_path(str(p))
             if existing is None:
-                dup = store.find_by_sha(digest)
                 rec = store.add_recording(p.name, p, sha256=digest)
                 new += 1
-                kind = "imported"
-                if dup:
-                    store.set_status(rec["id"], "duplicate")
-                    rec = store.get(rec["id"])
-                    kind = "duplicate"
+                kind = "duplicate" if rec["status"] == "duplicate" else "imported"
                 store.add_hash_observation(
                     rec["id"], p, digest, size=signature["size"],
                     mtime_ns=signature["mtime_ns"], kind=kind)

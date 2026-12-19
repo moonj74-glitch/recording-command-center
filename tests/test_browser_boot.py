@@ -1,7 +1,7 @@
 """Real headless-browser boot test for the RCC portal. Signed: Vibe Computer Code.
 
 Loads the actual HTTP page in Chromium, waits for the recording list, opens a
-recording, and checks the tokenized audio element. No external network or audio
+recording, and checks cookie-authenticated audio. No external network or audio
 playback is required. Skips only when Playwright or a browser is unavailable.
 """
 from __future__ import annotations
@@ -31,7 +31,7 @@ def _browser_executable() -> str:
     pytest.skip("Set RCC_BROWSER_EXECUTABLE to an installed Chromium browser")
 
 
-def test_portal_boots_and_opens_tokenized_audio_in_real_browser(tmp_path):
+def test_portal_boots_and_opens_cookie_authenticated_audio_in_real_browser(tmp_path):
     token = "boot-test-token"
     audio = tmp_path / "boot.wav"
     audio.write_bytes(b"synthetic browser fixture; not played")
@@ -58,10 +58,21 @@ def test_portal_boots_and_opens_tokenized_audio_in_real_browser(tmp_path):
                     raise AssertionError(f"portal did not boot; browser page errors: {errors}") from exc
                 assert page.locator("#list .rec").count() == 1
                 assert "boot.wav" in page.locator("#list").inner_text()
+                assert "token=" not in page.url
+                cookies = page.context.cookies(base)
+                auth = next(c for c in cookies if c["name"] == "rcc_token")
+                assert auth["httpOnly"] is True and auth["sameSite"] == "Strict"
                 page.locator("#list button", has_text="open").click()
                 page.wait_for_selector("#segs audio", timeout=10_000)
                 src = page.locator("#segs audio").get_attribute("src")
-                assert src == f"/api/recordings/1/audio?token={token}"
+                assert src == "/api/recordings/1/audio"
+                for fmt in ("SRT", "TXT", "DOCX"):
+                    button = page.locator("#list button", has_text=fmt)
+                    assert button.count() == 1
+                    assert "token=" not in button.get_attribute("onclick")
+                with page.expect_download() as download_info:
+                    page.locator("#list button", has_text="SRT").click()
+                assert download_info.value.suggested_filename == "boot.wav.srt"
                 assert errors == [], f"browser page errors: {errors}"
             finally:
                 browser.close()

@@ -1,6 +1,7 @@
 import http.client
 import json
 import threading
+import time
 
 import pytest
 
@@ -37,6 +38,19 @@ def req(port, method, path, body=None, token="sekret"):
     return r.status, data
 
 
+def wait_for_state(port, rid, expected, token="sekret"):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        status, data = req(port, "GET", f"/api/recordings/{rid}/transcribe", token=token)
+        assert status == 200
+        body = json.loads(data)
+        if body["state"] == expected:
+            return body
+        assert body["state"] != "failed", body
+        time.sleep(0.02)
+    raise AssertionError(f"transcription did not reach {expected}")
+
+
 def test_token_required(env):
     _, _, port = env
     status, _ = req(port, "GET", "/api/recordings", token=None)
@@ -61,10 +75,11 @@ def test_upload_list_search_audio_transcribe(env):
     status, data = req(port, "POST", f"/api/recordings/{rec['id']}/transcribe")
     assert status == 200 and json.loads(data)["mode"] == "preview" and calls == []
 
-    # run transcribes via the (fake) local engine and stores segments
+    # Run enqueues via the fake local engine and stores segments off-thread. Vibe Computer Code.
     status, data = req(port, "POST", f"/api/recordings/{rec['id']}/transcribe?run=1")
-    assert status == 200 and json.loads(data)["segments"] == 1 and calls
-    assert store.get(rec["id"])["status"] == "transcribed"
+    assert status == 202 and json.loads(data)["queued"] is True
+    assert wait_for_state(port, rec["id"], "transcribed")["error"] is None
+    assert calls and store.get(rec["id"])["status"] == "transcribed"
 
     status, data = req(port, "GET", f"/api/recordings/{rec['id']}")
     assert json.loads(data)["segments"][0]["text"] == "hello from the porch"

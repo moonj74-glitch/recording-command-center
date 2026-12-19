@@ -1,0 +1,4 @@
+-r requirements.txt
+# Test and optional real-browser dependencies. Vibe Computer Code.
+pytest>=9.0
+playwright>=1.40

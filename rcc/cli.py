@@ -4,9 +4,10 @@
     py -m rcc add --db recordings.db --audio C:\\...\\rec.wav [--run]
     py -m rcc search --db recordings.db --q "keyword"
     py -m rcc stats --db recordings.db
+    py -m rcc backup --db recordings.db --out C:\\...\\recordings-backup.db
 
-Local only. Audio and transcripts never leave this machine; phone access goes
-over LAN/Tailscale with the token. Transcription uses the local Whisper model.
+No cloud API is used. Phone access goes over LAN/Tailscale only when explicitly
+bound with a token. Transcription uses the local Whisper model. Vibe Computer Code.
 """
 from __future__ import annotations
 
@@ -34,7 +35,7 @@ def main(argv=None) -> int:
     p.add_argument("--version", action="version", version=f"rcc {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    for name in ("serve", "add", "search", "stats", "export", "label", "watch"):
+    for name in ("serve", "add", "search", "stats", "export", "label", "watch", "backup"):
         sp = sub.add_parser(name)
         sp.add_argument("--db", required=True, help="path to the SQLite database file")
     sub.choices["watch"].add_argument("--inbox", required=True, help="folder to poll for new audio exports")
@@ -48,6 +49,8 @@ def main(argv=None) -> int:
     sub.choices["export"].add_argument("--id", type=int, required=True, help="recording id")
     sub.choices["export"].add_argument("--fmt", choices=["srt", "txt", "docx"], default="srt")
     sub.choices["export"].add_argument("--out", required=True, help="new output file path")
+    sub.choices["backup"].add_argument("--out", required=True,
+                                      help="new SQLite backup path (must not exist)")
     sub.choices["serve"].add_argument("--host", default="127.0.0.1")
     sub.choices["serve"].add_argument("--port", type=int, default=8765)
     sub.choices["serve"].add_argument("--token", default=None,
@@ -59,6 +62,12 @@ def main(argv=None) -> int:
     sub.choices["search"].add_argument("--q", required=True)
 
     a = p.parse_args(argv)
+    if a.cmd == "serve":
+        from .server import validate_bind_token
+        try:
+            validate_bind_token(a.host, a.token)
+        except ValueError as exc:
+            p.error(str(exc))
     store = _store(a)
 
     if a.cmd == "stats":
@@ -66,6 +75,11 @@ def main(argv=None) -> int:
         return 0
     if a.cmd == "search":
         print(json.dumps(store.search(a.q), indent=2))
+        return 0
+    if a.cmd == "backup":
+        out = t.approved(a.out, exists=False)
+        destination = store.backup(out)
+        print(f"Wrote consistent SQLite backup: {destination}")
         return 0
     if a.cmd == "watch":
         from .watcher import watch_inbox
@@ -91,6 +105,9 @@ def main(argv=None) -> int:
         audio = t.approved(a.audio, exists=True)
         rec = store.add_recording(audio.name, audio, sha256_file(audio), t.probe(audio))
         print(json.dumps(rec, indent=2))
+        if a.run and rec["status"] == "duplicate":
+            print(f"Duplicate of recording {rec['duplicate_of']}; transcription skipped.")
+            return 0
         if a.run:
             from .transcribe import model_ready, transcribe_file
             if not model_ready():
@@ -103,14 +120,18 @@ def main(argv=None) -> int:
     if a.cmd == "serve":
         from .server import make_server
         uploads = Path(a.uploads) if a.uploads else store.path.parent / "uploads"
-        srv = make_server(store, uploads, host=a.host, port=a.port, token=a.token, threads=a.threads)
+        token = None if a.token is not None and not a.token.strip() else a.token
+        srv = make_server(store, uploads, host=a.host, port=a.port, token=token, threads=a.threads)
         print(f"Recording Command Center v{__version__} on http://{a.host}:{a.port} "
-              f"(db {store.path}, uploads {uploads}, token {'set' if a.token else 'OFF — localhost only'})")
-        print("Local only: audio and transcripts stay on this machine. Ctrl+C to stop.")
+              f"(db {store.path}, uploads {uploads}, token {'set' if token else 'OFF — localhost only'})")
+        print("No cloud API is used. Ctrl+C to stop.")
         try:
             srv.serve_forever()
         except KeyboardInterrupt:
             pass
+        finally:
+            srv.server_close()
+            store.close()
         return 0
     return 2
 

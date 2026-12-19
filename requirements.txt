@@ -1,0 +1,3 @@
+# Direct RCC runtime imports; model files remain local and separate. Vibe Computer Code.
+faster-whisper>=1.0
+python-docx>=1.0

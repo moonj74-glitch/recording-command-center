@@ -1,6 +1,7 @@
 import http.client
 import json
 import threading
+import time
 
 import pytest
 
@@ -55,17 +56,47 @@ def test_retranscribe_preserves_speaker_labels(env):
     store.replace_segments(rid, SEGS)
     store.set_speaker(rid, 0, "Jason")
     status, data = req(port, "POST", f"/api/recordings/{rid}/transcribe?run=1")
-    assert status == 200
+    assert status == 202 and json.loads(data)["queued"] is True
+    deadline = time.monotonic() + 5
+    while store.get(rid)["queue_status"] not in ("transcribed", "failed"):
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    assert store.get(rid)["queue_status"] == "transcribed"
     segs = store.segments(rid)
     assert segs[0]["text"] == "hi again" and segs[0]["speaker"] == "Jason"  # matched within 0.5s
 
 
-def test_duplicate_upload_conflict_or_new_row(env):
+def test_same_name_different_bytes_is_a_distinct_new_row(env):
     store, port = env
     req(port, "POST", "/api/upload?name=a.wav", body=b"RIFF 1")
     status, data = req(port, "POST", "/api/upload?name=a.wav", body=b"RIFF 22")
-    assert status == 200  # same display name -> unique internal path, new row
-    assert len(store.list_recordings()) == 2
+    assert status == 200  # Same display name, different bytes: Vibe Computer Code.
+    records = store.list_recordings()
+    assert len(records) == 2
+    assert all(r["status"] == "new" and r["duplicate_of"] is None for r in records)
+
+
+def test_identical_upload_is_linked_duplicate_without_overwrite(env):
+    store, port = env
+    status, data = req(port, "POST", "/api/upload?name=original.wav", body=b"RIFF same")
+    assert status == 200
+    original = json.loads(data)["recording"]
+    status, data = req(port, "POST", "/api/upload?name=copy.wav", body=b"RIFF same")
+    assert status == 200
+    response = json.loads(data)
+    duplicate = response["recording"]
+    assert response["duplicate"] is True and response["duplicate_of"] == original["id"]
+    assert duplicate["status"] == "duplicate" and duplicate["duplicate_of"] == original["id"]
+    assert duplicate["path"] != original["path"]
+    assert __import__("pathlib").Path(duplicate["path"]).read_bytes() == b"RIFF same"
+    assert __import__("pathlib").Path(original["path"]).read_bytes() == b"RIFF same"
+    assert store.get(original["id"])["status"] == "new"
+
+    store.set_queue_status(duplicate["id"], "transcribed")
+    assert store.get(duplicate["id"])["status"] == "duplicate"
+    status, data = req(port, "POST", "/api/upload?name=third.wav", body=b"RIFF same")
+    third = json.loads(data)["recording"]
+    assert status == 200 and third["duplicate_of"] == original["id"]
 
 
 def test_same_name_same_size_uploads_never_overwrite(env):

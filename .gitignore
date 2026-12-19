@@ -8,4 +8,7 @@ __pycache__/
 *.db-journal
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite3
+*.server.lock
 uploads/
