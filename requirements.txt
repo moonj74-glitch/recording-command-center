@@ -1,8 +1,7 @@
-# Direct RCC runtime imports; model files remain local and separate. Vibe Computer Code.
+# Direct RCC runtime imports; model files remain local and separate.
+# Install from this repo root with the shared checkout beside this repo.
+# Private local packages; no package-index publication. Vibe Computer Code.
 faster-whisper>=1.0
 python-docx>=1.0
-# Shared local package: private sibling checkout, never published to an index.
-# Install it first from this folder:  py -m pip install ../local-tape-transcriber
-# The direct reference below is relative to the folder you run pip from, so
-# keep both checkouts side by side and run pip from this folder.
-local-tape-transcriber @ file:../local-tape-transcriber
+-e ../local-tape-transcriber
+-e .

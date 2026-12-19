@@ -1,0 +1,29 @@
+# Local package metadata. Vibe Computer Code, 2026-12-18.
+# Private project: do not publish to a package index.
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "recording-command-center"
+version = "0.1.0"
+description = "Private local recording ingest, transcription, search, backup, and portal."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Private — all rights reserved; not for redistribution."}
+authors = [{name = "Jason"}]
+dependencies = [
+    "local-tape-transcriber==0.1.0",
+    "faster-whisper>=1.0",
+    "python-docx>=1.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=9.0", "playwright>=1.40"]
+
+[project.scripts]
+rcc = "rcc.cli:main"
+
+[tool.setuptools]
+packages = ["rcc"]

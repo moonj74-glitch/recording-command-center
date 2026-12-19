@@ -12,40 +12,40 @@ RCC.
 
 ## Install
 
-Install the shared local package first, then RCC's requirements. Run both from
-this folder with the two checkouts side by side (`.../api-programs/recording-command-center`
-and `.../api-programs/local-tape-transcriber`); the shared package is private and
-is not published to any package index:
+From this folder with the two checkouts side by side
+(`.../api-programs/recording-command-center` and
+`.../api-programs/local-tape-transcriber`), install RCC and the shared package:
 
 ```
-py -m pip install ../local-tape-transcriber
 py -m pip install -r requirements.txt
 ```
 
-`requirements.txt` also declares the shared package as a direct local
-requirement (`local-tape-transcriber @ file:../local-tape-transcriber`, resolved
-relative to the folder you run pip from), so the second command alone installs
-everything when the layout above is preserved.
+The requirements install both private local packages in editable mode; neither
+is published to a package index. RCC also has `pyproject.toml` metadata and an
+`rcc` console command. Its shared dependency is declared as
+`local-tape-transcriber==0.1.0`, so an offline wheel install must provide that
+wheel alongside RCC rather than expecting a package index.
 
 The shared package reads three optional environment variables:
 
 - `LOCAL_TAPE_TRANSCRIBER_ROOT` — root that approved paths must stay under
   (default `C:\Users\jason`);
 - `LOCAL_TAPE_TRANSCRIBER_MODEL` — Faster Whisper model directory
-  (default `<installed package>/models/small.en`);
+  (default `C:\Users\jason\api-programs\local-tape-transcriber\models\small.en`,
+  independent of the installed package's `site-packages` location);
 - `LOCAL_TAPE_TRANSCRIBER_FFMPEG_BIN` — directory containing `ffmpeg.exe` /
   `ffprobe.exe` used for probing and audio decoding.
 
 ## Use
 
 ```
-py -m rcc serve --db C:\...\recordings.db
-py -m rcc serve --db C:\...\recordings.db --host 0.0.0.0 --token SOMETHING_SECRET
-py -m rcc add   --db C:\...\recordings.db --audio C:\...\rec.wav [--run]
-py -m rcc watch --db C:\...\recordings.db --inbox C:\...\PLAUD-exports [--run] [--once]
-py -m rcc search --db C:\...\recordings.db --q "keyword"
-py -m rcc stats --db C:\...\recordings.db
-py -m rcc backup --db C:\...\recordings.db --out C:\...\recordings-backup.db
+rcc serve --db C:\...\recordings.db
+rcc serve --db C:\...\recordings.db --host 0.0.0.0 --token SOMETHING_SECRET
+rcc add   --db C:\...\recordings.db --audio C:\...\rec.wav [--run]
+rcc watch --db C:\...\recordings.db --inbox C:\...\PLAUD-exports [--run] [--once]
+rcc search --db C:\...\recordings.db --q "keyword"
+rcc stats --db C:\...\recordings.db
+rcc backup --db C:\...\recordings.db --out C:\...\recordings-backup.db
 ```
 
 `127.0.0.1`, `localhost`, and `::1` may run without a token. Every other bind
