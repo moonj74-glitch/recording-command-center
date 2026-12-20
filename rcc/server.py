@@ -21,6 +21,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
 from .storage import Store, sha256_file
+from .audio_validation import validate_audio_upload
 from .transcription_queue import TranscriptionQueue
 from .database_lock import DatabaseLock
 from . import __version__
@@ -397,6 +398,10 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
                 ext = Path(name).suffix.lower()
                 if ext not in AUDIO_EXTS:
                     return self._json({"error": "unsupported audio extension"}, 400)
+                try:
+                    validate_audio_upload(body, ext, length)
+                except ValueError as exc:
+                    return self._json({"error": str(exc)}, 400)
                 # Hashing/fsync can be slow; never hold the database/queue lock for it.
                 dest, digest = publish_upload(uploads, body, ext)
                 with db_lock:
