@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from rcc.export import render, to_srt
+from rcc.export import render, to_srt, to_txt
 from rcc.storage import Store
 
 
@@ -16,6 +16,19 @@ def test_srt_format():
     assert "00:00:00,000 --> 00:00:02,500" in text
     assert "00:01:05,250 --> 00:01:07,000" in text
     assert "hello there" in text and "2\n" in text
+
+
+def test_export_timestamps_carry_into_the_next_minute_and_hour():
+    segments = [
+        {"start": 59.9994, "end": 59.9996, "text": "minute"},
+        {"start": 3599.9996, "end": 3600.125, "text": "hour"},
+    ]
+    srt = to_srt(segments)
+    assert "00:00:59,999 --> 00:01:00,000" in srt
+    assert "01:00:00,000 --> 01:00:00,125" in srt
+    text = to_txt(REC, segments)
+    assert "[01:00.00] minute" in text
+    assert "[60:00.00] hour" in text
 
 
 def test_txt_and_docx():

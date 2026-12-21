@@ -3,11 +3,11 @@ from __future__ import annotations
 
 
 def _srt_stamp(seconds: float) -> str:
-    seconds = max(0.0, float(seconds))
-    h = int(seconds // 3600)
-    m = int((seconds % 3600) // 60)
-    s = seconds % 60
-    return f"{h:02d}:{m:02d}:{s:06.3f}".replace(".", ",")
+    total_ms = round(max(0.0, float(seconds)) * 1000)
+    whole_seconds, milliseconds = divmod(total_ms, 1000)
+    hours, remainder = divmod(whole_seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d},{milliseconds:03d}"
 
 
 def _spk(s: dict) -> str:
@@ -28,7 +28,10 @@ def to_txt(rec: dict, segments: list[dict]) -> str:
         "",
     ]
     for s in segments:
-        stamp = f"[{int(s['start'] // 60):02d}:{s['start'] % 60:05.2f}]"
+        total_cs = round(max(0.0, float(s['start'])) * 100)
+        whole_seconds, centiseconds = divmod(total_cs, 100)
+        minutes, seconds = divmod(whole_seconds, 60)
+        stamp = f"[{minutes:02d}:{seconds:02d}.{centiseconds:02d}]"
         lines.append(f"{stamp} {_spk(s)}{s['text']}")
     return "\n".join(lines) + "\n"
 
