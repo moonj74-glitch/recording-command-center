@@ -51,3 +51,28 @@ def test_speaker_endpoint(tmp_path):
     assert status == 400
     srv.shutdown()
     store.close()
+
+
+def test_speaker_endpoint_rejects_malformed_payloads_with_400(tmp_path):
+    # A null, list or non-object payload used to raise TypeError inside the
+    # request handler, so the client got a dropped connection and no answer.
+    store = Store(tmp_path / "db.sqlite")
+    store.add_recording("a.wav", tmp_path / "a.wav")
+    store.replace_segments(1, SEGS)
+    srv = make_server(store, tmp_path / "up", port=0, transcriber=lambda p, t: [])
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_address[1]
+    try:
+        for raw in ('{"index": null}', '{"index": [0]}', '[1]', '"text"', '{"index": true}'):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            c.request("POST", "/api/recordings/1/speaker", body=raw,
+                      headers={"Content-Type": "application/json"})
+            r = c.getresponse()
+            status, body = r.status, json.loads(r.read())
+            c.close()
+            assert status == 400, (raw, status, body)
+            assert "error" in body
+        assert all(seg["speaker"] is None for seg in store.segments(1))
+    finally:
+        srv.shutdown()
+        store.close()

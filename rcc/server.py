@@ -424,8 +424,15 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
                     return self._json({"error": "not found"}, 404)
                 try:
                     payload = json.loads(body.decode("utf-8") or "{}")
+                    # Reject malformed JSON shapes with a 400 instead of letting
+                    # a TypeError drop the connection. Claude Duet, 2026-12-23.
+                    if not isinstance(payload, dict):
+                        raise ValueError("request body must be a JSON object")
+                    index = payload.get("index")
+                    if isinstance(index, bool) or not isinstance(index, (int, str)):
+                        raise ValueError("index must be a whole number")
                     with db_lock:
-                        store.set_speaker(rec["id"], int(payload["index"]), str(payload.get("speaker") or "") or None)
+                        store.set_speaker(rec["id"], int(index), str(payload.get("speaker") or "") or None)
                         speakers = store.speakers(rec["id"])
                 except (ValueError, KeyError, json.JSONDecodeError) as e:
                     return self._json({"error": str(e)}, 400)
