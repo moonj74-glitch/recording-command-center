@@ -315,6 +315,13 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
                     return
                 length -= len(chunk)
 
+        def _drop_small_body(self):
+            """Before an early refusal: hanging up on unread bytes can lose the answer on Windows."""
+            length = (self.headers.get("Content-Length") or "").strip()
+            # shortcut: over 1 MB the sender may see a dropped connection; a stranger gets no more time than that
+            if length.isascii() and length.isdigit() and len(length) < 8 and int(length) <= 2**20:
+                self._drop_body(int(length))
+
         def _same_origin(self, value):
             if not value:
                 return False
@@ -446,13 +453,16 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
 
         def do_POST(self):
             if not self._known_host():
+                self._drop_small_body()
                 return self._refuse_host()
             u = urlparse(self.path)
             q = parse_qs(u.query)
             if not self._authorized(q):
+                self._drop_small_body()
                 return self._json({"error": "unauthorized"}, 401)
             origin = self.headers.get("Origin") or self.headers.get("Referer")
             if (origin or self._cookie_auth) and not self._same_origin(origin):
+                self._drop_small_body()
                 return self._json({"error": "cross-origin POST refused"}, 403)
             raw_lengths = self.headers.get_all("Content-Length") or []
             raw_length = raw_lengths[0].strip() if raw_lengths else "0"

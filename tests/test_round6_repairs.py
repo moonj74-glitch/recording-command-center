@@ -57,6 +57,15 @@ def test_without_a_token_another_site_name_cannot_change_anything(portal):
     assert status == 403 and store.list_recordings() == [] and list(up.iterdir()) == []
 
 
+def test_a_turned_away_upload_always_hears_why(portal):
+    # Hanging up on unread bytes could lose the answer on Windows.
+    store, port, up = portal
+    for _ in range(20):
+        for host, origin in (("evil.example", "http://evil.example"), ("localhost", "http://evil.example")):
+            assert ask(port, "POST", "/api/upload?name=a.wav", bytes(900000), Host=host, Origin=origin)[0] == 403
+    assert store.list_recordings() == [] and list(up.iterdir()) == []
+
+
 @pytest.mark.parametrize("name", ["localhost", "LOCALHOST:8765", "127.0.0.1", "127.0.0.1:8765", "[::1]:8765", "[::1]"])
 def test_this_computers_own_names_still_work(portal, name):
     assert ask(portal[1], "GET", "/api/recordings", Host=name) == (200, b"[]")
