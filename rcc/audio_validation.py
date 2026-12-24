@@ -369,3 +369,11 @@ def validate_audio_upload(body: bytes, extension: str, declared_length: int) -> 
     if not valid:
         raise ValueError("audio data does not match a supported " + extension.lstrip(".").upper() + " recording")
 
+
+def audio_length(path) -> float | None:
+    """Seconds, or None when it can't be measured: a recording is never refused for that."""
+    try:
+        import transcriber
+        return transcriber.probe(path)
+    except Exception:
+        return None

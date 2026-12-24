@@ -437,6 +437,8 @@ class Store:
     def set_speaker(self, rid: int, index: int, speaker: str):
         """Label segment `index` (0-based, in time order) of recording rid."""
         speaker = speaker or None
+        if speaker and len(speaker) > 200:
+            raise ValueError("speaker name is too long (200 letters at most)")
         rows = self.db.execute(
             "SELECT id FROM segments WHERE recording_id=? ORDER BY start", (rid,)).fetchall()
         if not 0 <= index < len(rows):

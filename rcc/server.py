@@ -15,6 +15,7 @@ import re
 import ssl
 import tempfile
 import threading
+import time
 import uuid
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,7 +23,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
 from .storage import Store
-from .audio_validation import validate_audio_file
+from .audio_validation import audio_length, validate_audio_file
 from .transcription_queue import TranscriptionQueue
 from .database_lock import DatabaseLock
 from . import __version__
@@ -218,6 +219,9 @@ def publish_upload(uploads: Path, temp: Path, extension: str) -> Path:
         temp.unlink(missing_ok=True)
 
 
+WRONG_TOKEN_DELAY = 1.0
+
+
 class RCCServer(ThreadingHTTPServer):
     """HTTP server that owns and stops its transcription worker (Vibe Computer Code)."""
 
@@ -259,6 +263,8 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
     transcription_queue = TranscriptionQueue(store, transcriber, threads, db_lock)
 
     class H(BaseHTTPRequestHandler):
+        timeout = 120  # seconds without a single byte either way, then the connection is closed
+
         def log_message(self, *a):
             pass
 
@@ -273,6 +279,8 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
                    for value in (query_token, bearer)):
                 self._set_auth_cookie = True
                 return True
+            if query_token is not None or bearer is not None:
+                time.sleep(WRONG_TOKEN_DELAY)  # guessing the password takes too long to be worth it
             raw_cookie = self.headers.get("Cookie")
             if raw_cookie:
                 cookie = SimpleCookie()
@@ -468,6 +476,7 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
                     validate_audio_file(temp, ext, length)
                     # Hashing/fsync can be slow; never hold the database/queue lock for it.
                     dest = publish_upload(uploads, temp, ext)
+                    seconds = audio_length(dest)
                 except ValueError as exc:
                     if temp is not None:
                         temp.unlink(missing_ok=True)
@@ -481,7 +490,7 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
                     try:
                         # Keep the sanitized user name for display/export; only
                         # the internal path is unique and collision-resistant.
-                        rec = store.add_recording(name, dest, digest)
+                        rec = store.add_recording(name, dest, digest, seconds)
                     except ValueError as e:
                         # Do not delete the published file: a concurrent owner
                         # may have registered it. Leave manual-recovery evidence.

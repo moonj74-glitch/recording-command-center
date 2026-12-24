@@ -46,6 +46,7 @@ The shared package reads three optional environment variables:
 ```
 rcc serve --db C:\...\recordings.db
 rcc serve --db C:\...\recordings.db --host 0.0.0.0 --token SOMETHING_SECRET
+# or set RCC_TOKEN first and leave --token out, so other programs on the PC can't see the password
 rcc add   --db C:\...\recordings.db --audio C:\...\rec.wav [--run]
 rcc watch --db C:\...\recordings.db --inbox C:\...\PLAUD-exports [--run] [--once]
 rcc search --db C:\...\recordings.db --q "keyword"

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -52,8 +53,9 @@ def main(argv=None) -> int:
                                       help="new SQLite backup path (must not exist)")
     sub.choices["serve"].add_argument("--host", default="127.0.0.1")
     sub.choices["serve"].add_argument("--port", type=int, default=8765)
-    sub.choices["serve"].add_argument("--token", default=None,
-                                      help="required for phone access; omit for localhost-only")
+    sub.choices["serve"].add_argument("--token", default=os.environ.get("RCC_TOKEN"),
+                                      help="required for phone access; omit for localhost-only. Setting RCC_TOKEN "
+                                           "instead keeps it out of the list of running programs")
     sub.choices["serve"].add_argument("--uploads", default=None, help="upload folder (default <db dir>/uploads)")
     sub.choices["serve"].add_argument("--threads", type=int, default=2, choices=[1, 2, 3, 4])
     sub.choices["add"].add_argument("--audio", required=True)

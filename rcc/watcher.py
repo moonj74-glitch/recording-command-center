@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 from .storage import Store, sha256_file
+from .audio_validation import audio_length
 from .server import AUDIO_EXTS
 
 
@@ -151,7 +152,7 @@ def scan_inbox(store: Store, inbox: Path, transcriber=None, transcribe: bool = F
 
             existing = store.get_recording_by_path(str(p))
             if existing is None:
-                rec = store.add_recording(p.name, p, sha256=digest)
+                rec = store.add_recording(p.name, p, sha256=digest, duration=audio_length(p))
                 new += 1
                 kind = "duplicate" if rec["status"] == "duplicate" else "imported"
                 store.add_hash_observation(
