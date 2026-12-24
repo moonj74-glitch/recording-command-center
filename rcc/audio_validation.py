@@ -5,6 +5,7 @@ malformed headers before a file or database row is created.
 """
 from __future__ import annotations
 
+import mmap
 import struct
 
 
@@ -62,7 +63,7 @@ def _mp3_frame(data, offset):
 
 def _mp3(data):
     pos = 0
-    if data.startswith(b"ID3"):
+    if data[:3] == b"ID3":
         if len(data) < 10 or any(x & 0x80 for x in data[6:10]):
             return False
         pos = 10 + sum(x << (7 * (3 - i)) for i, x in enumerate(data[6:10]))
@@ -77,7 +78,7 @@ def _mp3(data):
         following = _mp3_frame(data, tail)
         if following and following[1:3] == (version, rate) and (not metadata or not following[3]):
             return True
-        if offset == pos and not metadata and (tail == len(data) or (len(data) - tail == 128 and data.startswith(b"TAG", tail))):
+        if offset == pos and not metadata and (tail == len(data) or (len(data) - tail == 128 and data[tail:tail + 3] == b"TAG")):
             return True
     return False
 
@@ -308,7 +309,7 @@ def _webm(data):
     audio_tracks = set()
     for kind, start, end in _ebml(data, 0, len(data)):
         if kind == 0x1a45dfa3:
-            doc_type = any(k == 0x4282 and b - a == 4 and data.startswith(b"webm", a, b) for k, a, b in _ebml(data, start, end))
+            doc_type = any(k == 0x4282 and b - a == 4 and data[a:b] == b"webm" for k, a, b in _ebml(data, start, end))
         elif kind == 0x18538067:
             for typ, a, b in _ebml(data, start, end):
                 if typ == 0x1654ae6b:  # Tracks
@@ -342,6 +343,17 @@ _CHECKS = {
     ".wav": _wav, ".mp3": _mp3, ".m4a": _m4a,
     ".ogg": _ogg, ".flac": _flac, ".webm": _webm,
 }
+
+
+def validate_audio_file(path, extension: str, declared_length: int) -> None:
+    """The same checks on a file already on disk, without reading it all into memory."""
+    with open(path, "rb") as fh:
+        if fh.seek(0, 2) != declared_length:
+            raise ValueError("incomplete upload")
+        if not declared_length:
+            raise ValueError("empty audio upload")
+        with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            validate_audio_upload(data, extension, declared_length)
 
 
 def validate_audio_upload(body: bytes, extension: str, declared_length: int) -> None:

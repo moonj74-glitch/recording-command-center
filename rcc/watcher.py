@@ -2,8 +2,9 @@
 
 Designed for a PLAUD-cloud-synced export folder: files appear there by
 themselves. A file must have unchanged size/mtime across two polls before it
-is hashed. Existing paths are re-hashed so changed bytes are recorded instead
-of being treated as the original recording. Nothing is uploaded or deleted.
+is hashed. A path whose size or mtime changes is hashed again, and every path once
+a day and at each start, so changed bytes are recorded instead of being treated as
+the original recording. Nothing is uploaded or deleted.
 """
 from __future__ import annotations
 
@@ -14,6 +15,9 @@ from pathlib import Path
 
 from .storage import Store, sha256_file
 from .server import AUDIO_EXTS
+
+
+RECHECK_SECONDS = 24 * 60 * 60  # an unchanged-looking file is read in full again this often
 
 
 def _pending_state(store: Store, pending):
@@ -64,6 +68,37 @@ def _observe_existing(store: Store, existing: dict, path: Path, digest: str,
     return True
 
 
+def _transcribe_new(store: Store, existing: dict, p: Path, transcriber, transcribe: bool,
+                    threads: int, errors) -> None:
+    if not transcribe or transcriber is None or existing["status"] != "new":
+        return
+    # This state prevents blind retries after a crash or error.
+    store.set_status(existing["id"], "transcribing")
+    try:
+        segs = transcriber(p, threads)
+        store.replace_segments(existing["id"], segs)
+        store.set_status(existing["id"], "transcribed")
+    except Exception as exc:
+        try:
+            store.set_status(existing["id"], "error")
+        except Exception as store_exc:
+            _record_error(errors, p, "error_status", store_exc)
+        _record_error(errors, p, "transcribe", exc)
+
+
+def _name_interrupted(store: Store) -> None:
+    """A watcher that died mid-transcription left "transcribing" behind for ever.
+
+    Show it as an error, which the portal's transcribe button can retry. It is
+    still never retried by itself. Claude, 2026-12-23."""
+    for rec in store.list_recordings():
+        if rec["status"] == "transcribing":
+            store.set_status(rec["id"], "error")
+            print(json.dumps({"path": rec["path"], "stage": "transcribe",
+                              "error": "interrupted before it finished; press transcribe to try again"}),
+                  file=sys.stderr)
+
+
 def scan_inbox(store: Store, inbox: Path, transcriber=None, transcribe: bool = False,
                threads: int = 2, pending=None, errors=None) -> int:
     """One poll. Returns how many new recording rows were registered.
@@ -98,6 +133,15 @@ def scan_inbox(store: Store, inbox: Path, transcriber=None, transcribe: bool = F
                 pending[key] = signature
                 continue
 
+            checked = previous.get("checked_at")
+            if checked is not None and time.monotonic() - checked < RECHECK_SECONDS:
+                # Already read in full with this size and date: reading a folder of
+                # long recordings every 30 seconds kept the disk busy for good.
+                existing = store.get_recording_by_path(str(p))
+                if existing is not None:
+                    _transcribe_new(store, existing, p, transcriber, transcribe, threads, errors)
+                    continue
+
             digest = sha256_file(p)
             after = p.stat()
             if after.st_size != signature["size"] or after.st_mtime_ns != signature["mtime_ns"]:
@@ -119,20 +163,8 @@ def scan_inbox(store: Store, inbox: Path, transcriber=None, transcribe: bool = F
                                   signature["size"], signature["mtime_ns"])
                 existing = store.get(existing["id"])
 
-            if (transcribe and transcriber is not None
-                    and existing["status"] == "new"):
-                # This state prevents blind retries after a crash or error.
-                store.set_status(existing["id"], "transcribing")
-                try:
-                    segs = transcriber(p, threads)
-                    store.replace_segments(existing["id"], segs)
-                    store.set_status(existing["id"], "transcribed")
-                except Exception as exc:
-                    try:
-                        store.set_status(existing["id"], "error")
-                    except Exception as store_exc:
-                        _record_error(errors, p, "error_status", store_exc)
-                    _record_error(errors, p, "transcribe", exc)
+            previous["checked_at"] = time.monotonic()
+            _transcribe_new(store, existing, p, transcriber, transcribe, threads, errors)
         except Exception as exc:
             _record_error(errors, p, "scan", exc)
 
@@ -154,6 +186,8 @@ def watch_inbox(store: Store, inbox: Path, *, transcribe: bool = False, once: bo
         if not model_ready():
             raise RuntimeError("local Whisper model not installed; run without --run or install the model")
         transcriber = transcribe_file
+    if transcribe:
+        _name_interrupted(store)
     total = 0
     pending = {}
     while True:

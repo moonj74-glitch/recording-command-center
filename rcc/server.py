@@ -7,6 +7,7 @@ API is used; LAN clients are served only when explicitly bound. Vibe Computer Co
 """
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import os
@@ -20,8 +21,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
-from .storage import Store, sha256_file
-from .audio_validation import validate_audio_upload
+from .storage import Store
+from .audio_validation import validate_audio_file
 from .transcription_queue import TranscriptionQueue
 from .database_lock import DatabaseLock
 from . import __version__
@@ -30,6 +31,8 @@ AUDIO_EXTS = {".wav": "audio/wav", ".mp3": "audio/mpeg", ".m4a": "audio/mp4",
               ".ogg": "audio/ogg", ".flac": "audio/flac", ".webm": "audio/webm"}
 
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB per upload
+MAX_JSON_BYTES = 1024 * 1024  # every other request is a few words
+UPLOAD_CHUNK = 1024 * 1024
 AUTH_COOKIE = "rcc_token"
 LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -43,6 +46,14 @@ def validate_bind_token(host, token) -> None:
     """Refuse a non-loopback bind without a nonblank token (Vibe Computer Code)."""
     if not is_localhost(host) and (not isinstance(token, str) or not token.strip()):
         raise ValueError("a nonempty token is required when binding to a non-localhost host")
+
+
+def host_name(value) -> str:
+    """The name in a Host header, without the port: 'localhost', '127.0.0.1' or '::1'."""
+    value = (value or "").strip().lower()
+    if value.startswith("["):
+        return value[1:].partition("]")[0]
+    return value.rpartition(":")[0] if value.count(":") == 1 else value
 
 
 def auth_cookie(token: str, *, secure: bool = False) -> str:
@@ -145,44 +156,65 @@ async function search(){ const q = document.getElementById('q').value; if(!q) re
  document.querySelectorAll('#segs a.ts').forEach(a => a.onclick = () => play(+a.dataset.id)); }
 async function upload(){ const f = document.getElementById('f').files[0]; if(!f) return;
  msg.textContent = 'uploading...';
- await fetch('/api/upload?name='+encodeURIComponent(f.name), {method:'POST', body:f});
- msg.textContent = 'uploaded'; load(); }
+ try { const r = await fetch('/api/upload?name='+encodeURIComponent(f.name), {method:'POST', body:f});
+  const d = await r.json();
+  msg.textContent = !r.ok ? 'NOT uploaded: ' + (d.error || 'error ' + r.status) : d.duplicate ? 'uploaded (a copy of one already here)' : 'uploaded';
+ } catch (e) { msg.textContent = 'NOT uploaded: the connection to Recording Command Center was lost'; }
+ load(); }
 load();
 </script>"""
 
 
-def publish_upload(uploads: Path, body: bytes, extension: str):
-    """Write and fsync a temporary file, then exclusively publish a complete file.
+def receive_upload(uploads: Path, source, length: int):
+    """Copy `length` bytes from `source` to a temporary file, a piece at a time.
 
-    The returned path always has a unique internal name. A hard link publishes
-    the already-complete temporary inode without replacing any existing path.
-    The caller owns the returned file after publication; this function only
-    removes its own temporary name.
+    A 2 GB recording used to be held in memory whole. Returns the temporary path
+    and its SHA-256. The caller publishes or removes the file. Claude, 2026-12-23.
     """
     uploads = Path(uploads)
     uploads.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix=".upload-", suffix=".tmp", dir=uploads)
     temp = Path(temp_name)
-    published = None
+    digest = hashlib.sha256()
     try:
         with os.fdopen(fd, "wb") as fh:
-            fh.write(body)
+            remaining = length
+            while remaining:
+                chunk = source.read(min(UPLOAD_CHUNK, remaining))
+                if not chunk:
+                    raise ValueError("incomplete upload")
+                fh.write(chunk)
+                digest.update(chunk)
+                remaining -= len(chunk)
             fh.flush()
             os.fsync(fh.fileno())
-        digest = sha256_file(temp)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+    return temp, digest.hexdigest()
+
+
+def publish_upload(uploads: Path, temp: Path, extension: str) -> Path:
+    """Exclusively publish a complete, synced temporary file.
+
+    The returned path always has a unique internal name. A hard link publishes
+    the already-complete temporary inode without replacing any existing path.
+    The caller owns the returned file after publication; this function only
+    removes the temporary name.
+    """
+    uploads = Path(uploads)
+    temp = Path(temp)
+    try:
         for _ in range(100):
             dest = uploads / f"{uuid.uuid4().hex}{extension}"
             try:
                 os.link(temp, dest)
             except FileExistsError:
                 continue
-            published = dest
-            break
-        if published is None:
-            raise RuntimeError("could not allocate a unique upload path")
-        return published, digest
+            return dest
+        raise RuntimeError("could not allocate a unique upload path")
     finally:
-        # Never remove `published`: after a database error it is recovery evidence.
+        # Never remove the published file: after a database error it is recovery evidence.
         temp.unlink(missing_ok=True)
 
 
@@ -233,7 +265,7 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
         def _authorized(self, q):
             self._cookie_auth = False
             if token is None:
-                return True
+                return True  # only this computer, by its own name: see _known_host
             query_token = q.get("token", [None])[0]
             authorization = self.headers.get("Authorization", "")
             bearer = authorization[7:] if authorization.startswith("Bearer ") else None
@@ -253,6 +285,27 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
                     self._cookie_auth = True
                     return True
             return False
+
+        def _known_host(self):
+            """Without a token, answer only requests addressed to this computer by its own name.
+
+            A web page can point a name it owns at 127.0.0.1 and then read the answers.
+            The browser still sends that name here, so refusing it keeps recordings
+            private. With a token set, the token already does this. Claude, 2026-12-23.
+            """
+            return token is not None or is_localhost(host_name(self.headers.get("Host")))
+
+        def _refuse_host(self):
+            return self._json({"error": "open this page as localhost or 127.0.0.1, "
+                                        "or start the portal with a token"}, 403)
+
+        def _drop_body(self, length):
+            """Read a refused upload to its end, so the browser can receive the reason."""
+            while length:
+                chunk = self.rfile.read(min(UPLOAD_CHUNK, length))
+                if not chunk:
+                    return
+                length -= len(chunk)
 
         def _same_origin(self, value):
             if not value:
@@ -320,6 +373,8 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
                     remaining -= len(chunk)
 
         def do_GET(self):
+            if not self._known_host():
+                return self._refuse_host()
             u = urlparse(self.path)
             q = parse_qs(u.query)
             if not self._authorized(q):
@@ -355,7 +410,10 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
                 fmt = q.get("fmt", ["srt"])[0]
                 if fmt not in FORMATS:
                     return self._json({"error": "choose srt, txt or docx"}, 400)
-                data, ctype = render(fmt, rec, store.segments(rec["id"]))
+                try:
+                    data, ctype = render(fmt, rec, store.segments(rec["id"]))
+                except Exception as exc:  # say so instead of dropping the connection
+                    return self._json({"error": f"export failed: {type(exc).__name__}: {exc}"}, 500)
                 self.send_response(200)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Disposition",
@@ -375,6 +433,8 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
             return self._json({"error": "unknown route"}, 404)
 
         def do_POST(self):
+            if not self._known_host():
+                return self._refuse_host()
             u = urlparse(self.path)
             q = parse_qs(u.query)
             if not self._authorized(q):
@@ -392,18 +452,27 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
                 return self._json({"error": "invalid Content-Length"}, 400)
             if length > MAX_UPLOAD_BYTES:
                 return self._json({"error": f"upload too large (max {MAX_UPLOAD_BYTES // 2**30} GB)"}, 413)
-            body = self.rfile.read(length) if length else b""
             if u.path == "/api/upload":
                 name = (q.get("name", ["recording.bin"])[0]).replace("/", "_").replace("\\", "_")
                 ext = Path(name).suffix.lower()
                 if ext not in AUDIO_EXTS:
+                    self._drop_body(length)
                     return self._json({"error": "unsupported audio extension"}, 400)
+                temp = None
                 try:
-                    validate_audio_upload(body, ext, length)
+                    temp, digest = receive_upload(uploads, self.rfile, length)
+                    validate_audio_file(temp, ext, length)
+                    # Hashing/fsync can be slow; never hold the database/queue lock for it.
+                    dest = publish_upload(uploads, temp, ext)
                 except ValueError as exc:
+                    if temp is not None:
+                        temp.unlink(missing_ok=True)
                     return self._json({"error": str(exc)}, 400)
-                # Hashing/fsync can be slow; never hold the database/queue lock for it.
-                dest, digest = publish_upload(uploads, body, ext)
+                except OSError as exc:
+                    if temp is not None:
+                        temp.unlink(missing_ok=True)
+                    return self._json({"error": "the recording could not be saved on this computer "
+                                                f"({exc.strerror or type(exc).__name__})"}, 507)
                 with db_lock:
                     try:
                         # Keep the sanitized user name for display/export; only
@@ -417,6 +486,9 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
                     "ok": True, "recording": rec,
                     "duplicate": rec["status"] == "duplicate",
                     "duplicate_of": rec["duplicate_of"]})
+            if length > MAX_JSON_BYTES:
+                return self._json({"error": "request too large"}, 413)
+            body = self.rfile.read(length) if length else b""
             m = re.fullmatch(r"/api/recordings/(\d+)/speaker", u.path)
             if m:
                 rec = store.get(int(m.group(1)))

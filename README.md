@@ -53,6 +53,8 @@ rcc stats --db C:\...\recordings.db
 rcc backup --db C:\...\recordings.db --out C:\...\recordings-backup.db
 ```
 
+Without a token the portal answers only pages opened as `localhost`, `127.0.0.1` or `::1`,
+so another web site cannot point its own name at this computer and read the recordings.
 `127.0.0.1`, `localhost`, and `::1` may run without a token. Every other bind
 address requires a nonblank token; RCC rejects an unsafe bind before opening the
 database. Query (`?token=`) and `Authorization: Bearer` authentication remain
