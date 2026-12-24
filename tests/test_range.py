@@ -120,3 +120,32 @@ def test_range_reads_are_bounded(audio_env, monkeypatch):
     status, _, body = request(server.server_address[1], rid, "bytes=2-5")
     assert status == 206 and body == b"2345"
     assert read_sizes == [4]
+
+
+@pytest.mark.parametrize("range_header", [None, "bytes=0-3"])
+def test_recording_that_goes_away_after_the_look_is_answered(audio_env, monkeypatch, range_header):
+    """The file was there when looked for and gone when opened (moved, or held by another program). The request
+    was dropped without any answer (Z.ai, Round 6 rerun). Claude (claude-opus-5-6), 2026-12-24."""
+    _, server, _, audio, rid = audio_env
+    real = Path.open
+
+    def gone(self, *args, **kwargs):
+        if self == audio:
+            raise FileNotFoundError(2, "No such file or directory", str(self))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", gone)
+    status, headers, body = request(server.server_address[1], rid, range_header)
+    assert status == 404 and b"not found" in body and str(audio).encode() not in body
+
+
+def test_recording_path_that_cannot_be_opened_is_answered(audio_env):
+    """A real one, without a stand-in: a folder now sits where the recording was."""
+    _, server, _, audio, rid = audio_env
+    audio.unlink()
+    audio.mkdir()
+    status, _, body = request(server.server_address[1], rid)
+    assert status == 404 and b"not found" in body
+    audio.rmdir()
+    audio.write_bytes(DATA)
+    assert request(server.server_address[1], rid)[2] == DATA  # and it plays again once it is back

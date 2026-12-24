@@ -346,7 +346,11 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
 
         def _audio(self, path: Path, ctype: str):
             """Stream a full file or one bounded range (Vibe Computer Code)."""
-            with path.open("rb") as fh:
+            try:
+                fh = path.open("rb")
+            except OSError:  # it was there a moment ago: moved, removed or held by another program
+                return self._json({"error": "not found"}, 404)
+            with fh:
                 size = os.fstat(fh.fileno()).st_size
                 try:
                     byte_range = parse_byte_range(self.headers.get("Range"), size)
