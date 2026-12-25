@@ -82,6 +82,8 @@ transcript with its opening words, and says when it last looked and what needs a
 It needs Plaud's tool once: `npm install -g @plaud-ai/cli`, then sign in with
 `PLAUD_AUTH_MODE` set to `portal` and `plaud login`. The transcripts are as private as the
 recordings, so choose `--out` with care: everyone who can read that folder can read them.
+To take one out, delete its text file: it stays out, and leaves the list. The small `.filed`
+file beside the sound in `--inbox` remembers that; delete it too if you want the text back.
 
 ## Implemented behavior
 
