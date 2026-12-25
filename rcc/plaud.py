@@ -28,6 +28,7 @@ UNKNOWN = "Plaud's list came back in a form this program does not know; nothing 
 STATUS = "_START HERE - Plaud recordings.txt"
 PAGE = 100
 OPENING = 30  # words shown in the list, enough to tell the topic
+LOCK_WAITS = (0.5, 1, 2)  # seconds between tries when another program holds a file
 SETTLE = 5  # seconds between the two looks scan_inbox needs
 
 
@@ -98,8 +99,31 @@ def fetch(rec: dict, inbox: Path, run=run_plaud) -> Path | None:
     return final
 
 
+def _save(target: Path, data: bytes) -> None:
+    """All of it or none. Dropbox or a reader can hold a file for a moment, so look again a few times."""
+    part = target.with_name(target.name + ".part")
+    try:
+        part.write_bytes(data)
+        for wait in (*LOCK_WAITS, None):
+            try:
+                os.replace(part, target)
+                return
+            except PermissionError:
+                if wait is None:
+                    raise
+                time.sleep(wait)
+    finally:
+        try:
+            part.unlink(missing_ok=True)
+        except OSError:
+            pass  # held as well; the next save writes over it
+
+
 def file_transcripts(store, inbox: Path, out: Path) -> tuple[list[str], list[str]]:
-    """Write each finished transcript once. Returns the list of them, and a line for every one that failed."""
+    """Write each finished transcript once. Returns the list of them, and a line for every one that failed.
+
+    A small ".filed" note beside the sound on this PC remembers that it was written. When the note is
+    there and the transcript is not, a person took it out of the shared folder, so it stays out."""
     listed, problems = [], []
     for rec in store.list_recordings():
         path = Path(rec["path"])
@@ -107,18 +131,25 @@ def file_transcripts(store, inbox: Path, out: Path) -> tuple[list[str], list[str
             continue
         if rec["status"] in ("error", "changed"):
             problems.append(f"{path.stem}: could not be transcribed; the sound file is safe on the PC")
+        if rec["status"] == "duplicate":
+            listed.append(f"{path.stem}\r\n    (the same sound as another recording here, so it has no transcript of its own)")
         if rec["status"] != "transcribed":
             continue
         target = out / f"{path.stem}.txt"
+        filed = path.with_suffix(".filed")
+        if filed.exists() and not target.exists():
+            continue
         segments = store.segments(rec["id"])
         words = " ".join(s["text"] for s in segments).split()
-        listed.append(f"{target.name}\r\n    {' '.join(words[:OPENING]) or '(no words heard)'}")
-        if target.exists():
+        try:
+            if not target.exists():
+                _save(target, render("txt", rec, segments)[0])
+            filed.touch()
+        except OSError as exc:
+            problems.append(f"{path.stem}: transcribed, but its text file could not be saved "
+                            f"({exc.strerror or type(exc).__name__}); it will be tried again")
             continue
-        data, _ = render("txt", rec, segments)
-        part = target.with_suffix(".part")
-        part.write_bytes(data)
-        os.replace(part, target)
+        listed.append(f"{target.name}\r\n    {' '.join(words[:OPENING]) or '(no words heard)'}")
     return sorted(listed, reverse=True), problems
 
 
@@ -135,7 +166,7 @@ def write_status(out: Path, listed: list[str], problems: list[str], now: dt.date
     data = ("\r\n".join(lines) + "\r\n").encode("utf-8")
     target = out / STATUS
     if not target.exists() or target.read_bytes() != data:
-        target.write_bytes(data)
+        _save(target, data)
 
 
 def resume_interrupted(store, inbox: Path) -> None:
@@ -162,7 +193,11 @@ def one_pass(store, inbox: Path, out: Path, since: dt.datetime, transcriber, *, 
 
     def report(busy: Path | None = None) -> list[str]:
         listed, failed = file_transcripts(store, inbox, out)
-        write_status(out, listed, problems + failed, dt.datetime.now(), busy)
+        try:
+            write_status(out, listed, problems + failed, dt.datetime.now(), busy)
+        except OSError as exc:
+            # A list that could not be saved must never count against the recording being transcribed.
+            failed.append(f"{STATUS} could not be saved ({exc.strerror or type(exc).__name__}); it will be tried again")
         return problems + failed
 
     def file_first(path, threads):

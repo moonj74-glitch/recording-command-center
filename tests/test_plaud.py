@@ -1,5 +1,6 @@
 import datetime as dt
 import json
+import sys
 
 import pytest
 
@@ -42,6 +43,7 @@ class Fake:
 @pytest.fixture
 def place(tmp_path, monkeypatch):
     monkeypatch.setattr(plaud, "SETTLE", 0)
+    monkeypatch.setattr(plaud, "LOCK_WAITS", (0, 0), raising=False)
     inbox, out = tmp_path / "sound", tmp_path / "text"
     inbox.mkdir(), out.mkdir()
     store = Store(tmp_path / "db.sqlite")
@@ -203,3 +205,59 @@ def test_it_will_not_start_where_transcription_is_missing(place, monkeypatch):
     with pytest.raises(RuntimeError, match="not installed"):
         plaud.follow(store, inbox, out, SINCE, once=True)
     assert store.list_recordings() == [] and list(out.iterdir()) == []
+
+
+def held(monkeypatch, wanted, times):
+    """Another program (Dropbox, Notepad) holds the wanted file: Windows refuses to write or replace it."""
+    left, replace, write = [times], plaud.os.replace, plaud.Path.write_bytes
+
+    def check(path):
+        if wanted(plaud.Path(path).name) and left[0]:
+            left[0] -= 1
+            raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(plaud.os, "replace", lambda a, b: (check(b), replace(a, b))[1])
+    monkeypatch.setattr(plaud.Path, "write_bytes", lambda self, data: (check(self), write(self, data))[1])
+
+
+def test_a_held_start_file_never_costs_a_recording(place, monkeypatch):
+    store, inbox, out = place
+    held(monkeypatch, lambda n: n == plaud.STATUS, 6)  # longer than every wait, before and after the transcription
+    assert any("tried again" in p for p in go(place, Fake(ROWS[:1])))
+    assert [r["status"] for r in store.list_recordings()] == ["transcribed"] and len(texts(out)) == 1
+    assert go(place, Fake(ROWS[:1])) == []
+    assert "a thought about the river" in (out / plaud.STATUS).read_text(encoding="utf-8")
+
+
+def test_a_held_transcript_is_saved_on_the_next_look_and_the_program_goes_on(place, monkeypatch):
+    store, inbox, out = place
+    held(monkeypatch, lambda n: n.endswith("].txt"), 6)
+    assert any("could not be saved" in p for p in go(place, Fake()))
+    assert go(place, Fake()) == []
+    assert len(texts(out)) == 2 and not list(out.glob("*.part"))
+
+
+def test_a_short_hold_is_waited_out(place, monkeypatch):
+    held(monkeypatch, lambda n: n.endswith("].txt"), 1)
+    assert go(place, Fake(ROWS[:1])) == [] and len(texts(place[2])) == 1
+
+
+def test_a_transcript_jason_takes_out_stays_out(place):
+    store, inbox, out = place
+    go(place, Fake())
+    gone = out / f"2026-12-24 19-47-34 [{B}].txt"
+    gone.unlink()
+    assert go(place, Fake()) == []
+    assert not gone.exists() and len(texts(out)) == 1
+    assert B not in (out / plaud.STATUS).read_text(encoding="utf-8")
+
+
+_same = wav_bytes(5)
+
+
+def test_the_same_sound_twice_is_said(place, monkeypatch):
+    store, inbox, out = place
+    monkeypatch.setattr(sys.modules[__name__], "wav_bytes", lambda n=5: _same)
+    go(place, Fake(ROWS[:2]))
+    assert len(texts(out)) == 1
+    assert "the same sound as another recording" in (out / plaud.STATUS).read_text(encoding="utf-8")
