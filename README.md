@@ -79,6 +79,9 @@ each into `--out`. It never asks Plaud to transcribe, so it uses no Plaud minute
 changes nothing in Plaud. `_START HERE - Plaud recordings.txt` in the same folder lists every
 transcript with its opening words, and says when it last looked and what needs attention.
 
+`pythonw -m rcc.keeper run` keeps it going with no window and starts it again if it stops;
+`py -m rcc.keeper status` (or `on`, `off`) tells whether it is on and why it last stopped.
+
 It needs Plaud's tool once: `npm install -g @plaud-ai/cli@0.3.21`, then `plaud login`. The transcripts are as private as the
 recordings, so choose `--out` with care: everyone who can read that folder can read them.
 To take one out, delete its text file: it stays out, and leaves the list. The small `.filed`
