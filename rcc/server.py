@@ -123,44 +123,65 @@ header{display:flex;gap:.5em;flex-wrap:wrap;align-items:center}
 input,button{font:inherit} .rec{border:1px solid #ccc;border-radius:8px;padding:.5em;margin:.4em 0}
 #segs{white-space:pre-wrap;font-size:.9em} a.ts{cursor:pointer;color:#06c;text-decoration:none}</style>
 <h1>Recording Command Center <small>v__VER__</small></h1>
-<header><input id=q placeholder="search transcripts..."> <button onclick=search()>Search</button>
-<input type=file id=f> <button onclick=upload()>Upload</button> <span id=msg></span></header>
+<header><input id=q placeholder="search transcripts..." onkeydown="if(event.key==='Enter')search()"> <button onclick=search()>Search</button>
+<input type=file id=f> <button onclick=upload()>Upload</button> <span id=msg role=status></span></header>
 <div id=list></div><div id=segs></div>
 <script>
 if (new URLSearchParams(location.search).has('token')) history.replaceState({}, '', location.pathname);
-const j = (p) => fetch(p).then(r => r.json());
+const $ = (id) => document.getElementById(id), say = (t) => { $('msg').textContent = t; };
 const esc = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-async function load(){ const rs = await j('/api/recordings'); list.innerHTML = rs.map(r =>
- `<div class=rec><b>${esc(r.filename)}</b> — ${esc(r.status)}${r.duration?' · '+r.duration.toFixed(0)+'s':''}
+// Every request either answers or says why not: nothing here fails without a word.
+async function get(path, options) { let r;
+ try { r = await fetch(path, options); } catch (e) { throw Error('Recording Command Center is not answering. Is its window still open?'); }
+ if (!r.ok) { let why = ''; try { why = (await r.json()).error; } catch (e) { } throw Error(why || 'error ' + r.status); }
+ return r; }
+const j = async (path, options) => (await get(path, options)).json();
+const told = (work) => async (...a) => { try { return await work(...a); } catch (e) { say(e.message); } };
+const STATE = {queued: 'waiting to be transcribed', running: 'being transcribed now'};
+const state = (r) => STATE[r.queue_status] || (r.queue_status === 'failed' ? 'transcription failed: ' + (r.queue_error || 'no reason given') : r.status);
+let timer, open_, drawn = '';
+const load = told(async () => { clearTimeout(timer); const rs = await j('/api/recordings');
+ const html = rs.map(r =>
+ `<div class=rec><b>${esc(r.filename)}</b> — ${esc(state(r))}${r.duration?' · '+r.duration.toFixed(0)+'s':''}
   <button onclick=play(${r.id})>open</button>
   <button onclick=tr(${r.id})>transcribe</button>
   <span>export:</span>
-  <button onclick="location.href='/api/recordings/${r.id}/export?fmt=srt'">SRT</button>
-  <button onclick="location.href='/api/recordings/${r.id}/export?fmt=txt'">TXT</button>
-  <button onclick="location.href='/api/recordings/${r.id}/export?fmt=docx'">DOCX</button></div>`).join(''); }
-async function play(id){ const d = await j('/api/recordings/'+id);
- segs.innerHTML = '<audio controls src="/api/recordings/'+id+'/audio"></audio>\\n' +
-  d.segments.map(s => `<a class=ts data-t=${s.start} title="double-click to label speaker">[${s.start.toFixed(1)}]</a> ${(s.speaker?esc(s.speaker)+': ':'')}${esc(s.text)}`).join('\\n');
- document.querySelectorAll('a.ts').forEach((a, i) => { a.onclick = () => {
-   const au = document.querySelector('audio'); au.currentTime = +a.dataset.t; au.play(); };
-   a.ondblclick = async () => { const name = prompt('Speaker for this line:', a.dataset.sp || '');
+  <button onclick="save(${r.id},'srt')">SRT</button>
+  <button onclick="save(${r.id},'txt')">TXT</button>
+  <button onclick="save(${r.id},'docx')">DOCX</button></div>`).join('');
+ if (html !== drawn) $('list').innerHTML = drawn = html;
+ if (rs.some(r => STATE[r.queue_status])) timer = setTimeout(load, 5000); });     // until the transcription is done or has failed
+const save = told(async (id, fmt) => { const r = await get('/api/recordings/'+id+'/export?fmt='+fmt), a = document.createElement('a');
+ a.download = (/filename="([^"]+)"/.exec(r.headers.get('Content-Disposition')) || [])[1] || 'recording.' + fmt;
+ a.href = URL.createObjectURL(await r.blob()); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); });
+const play = told(async (id, at) => { const d = await j('/api/recordings/'+id);
+ if (open_ !== id || !$('sound')) { open_ = id;
+  $('segs').innerHTML = '<audio id=sound controls></audio><div id=lines></div>';
+  $('sound').onerror = () => say('The sound of ' + d.filename + ' could not be opened. The file may have been moved or removed.');
+  $('sound').src = '/api/recordings/'+id+'/audio'; }
+ if (at !== undefined) $('sound').currentTime = at;
+ $('lines').innerHTML = d.segments.map(s => `<a class=ts data-t=${s.start} title="double-click to label speaker">[${s.start.toFixed(1)}]</a> ${(s.speaker?esc(s.speaker)+': ':'')}${esc(s.text)}`).join('\\n') || 'No transcript yet.';
+ document.querySelectorAll('#lines a.ts').forEach((a, i) => { a.onclick = () => {
+   const au = $('sound'); au.currentTime = +a.dataset.t; au.play().catch(() => {}); };
+   a.ondblclick = told(async () => { const name = prompt('Speaker for this line:', d.segments[i].speaker || '');
      if (name === null) return;
-     await fetch('/api/recordings/'+id+'/speaker', {method:'POST',
+     await j('/api/recordings/'+id+'/speaker', {method:'POST',
        headers:{'Content-Type':'application/json'}, body: JSON.stringify({index: i, speaker: name})});
-     play(id); }; a.dataset.sp = d.segments[i].speaker || ''; }); }
-async function tr(id){ msg.textContent = 'queueing local transcription...';
- const r = await fetch('/api/recordings/'+id+'/transcribe?run=1', {method:'POST'});
- const d = await r.json(); msg.textContent = d.state ? 'transcription ' + d.state : (d.error || 'done'); load(); }
-async function search(){ const q = document.getElementById('q').value; if(!q) return load();
- const rs = await j('/api/search?q='+encodeURIComponent(q));
- segs.innerHTML = rs.map(s => `<div><b>${esc(s.filename)}</b> <a class=ts data-id=${s.recording_id} data-t=${s.start}>[${s.start.toFixed(1)}]</a> ${esc(s.text)}</div>`).join('');
- document.querySelectorAll('#segs a.ts').forEach(a => a.onclick = () => play(+a.dataset.id)); }
-async function upload(){ const f = document.getElementById('f').files[0]; if(!f) return;
- msg.textContent = 'uploading...';
- try { const r = await fetch('/api/upload?name='+encodeURIComponent(f.name), {method:'POST', body:f});
-  const d = await r.json();
-  msg.textContent = !r.ok ? 'NOT uploaded: ' + (d.error || 'error ' + r.status) : d.duplicate ? 'uploaded (a copy of one already here)' : 'uploaded';
- } catch (e) { msg.textContent = 'NOT uploaded: the connection to Recording Command Center was lost'; }
+     play(id); }); }); });
+const tr = told(async (id) => { say('queueing local transcription...');
+ const d = await j('/api/recordings/'+id+'/transcribe?run=1', {method:'POST'});
+ say('transcription ' + d.state); await load(); });
+const search = told(async () => { const q = $('q').value.trim(); if (!q) return load();
+ const rs = await j('/api/search?q='+encodeURIComponent(q)); open_ = 0;
+ $('segs').innerHTML = rs.map(s => `<div><b>${esc(s.filename)}</b> <a class=ts data-id=${s.recording_id} data-t=${s.start}>[${s.start.toFixed(1)}]</a> ${esc(s.text)}</div>`).join('')
+  || 'Nothing found for “' + esc(q) + '”.';
+ if (rs.length >= 50) $('segs').insertAdjacentHTML('beforeend', '<div>Only the first 50 are shown. Add a word to narrow it.</div>');
+ document.querySelectorAll('#segs a.ts').forEach(a => a.onclick = () => play(+a.dataset.id, +a.dataset.t)); });
+async function upload(){ const f = $('f').files[0]; if (!f) return say('Choose a recording first.');
+ say('uploading...');
+ try { const d = await j('/api/upload?name='+encodeURIComponent(f.name), {method:'POST', body:f});
+  say(d.duplicate ? 'uploaded (a copy of one already here)' : 'uploaded'); $('f').value = '';
+ } catch (e) { return say('NOT uploaded: ' + e.message); }
  load(); }
 load();
 </script>"""

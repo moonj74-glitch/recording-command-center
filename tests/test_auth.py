@@ -89,7 +89,7 @@ def test_query_and_bearer_bootstrap_cookie_then_cookie_authenticates(tmp_path):
         status, page_cookie, page = request("/?token=sekret")
         assert status == 200 and page_cookie
         assert b"history.replaceState" in page and b"const T" not in page
-        assert b"/audio\"></audio>" in page and b"token=" not in page
+        assert b"src = '/api/recordings/'+id+'/audio'" in page and b"token=" not in page
     finally:
         server.shutdown()
         server.server_close()

@@ -93,7 +93,8 @@ def test_portal_export_buttons_use_cookie_auth(tmp_path):
         parsed.load(set_cookie)
         cookie = f"rcc_token={parsed['rcc_token'].value}"
         for fmt in ("srt", "txt", "docx"):
-            assert f"/api/recordings/${{r.id}}/export?fmt={fmt}".encode() in page
+            assert f"save(${{r.id}},'{fmt}')".encode() in page
+        assert b"'/api/recordings/'+id+'/export?fmt='+fmt" in page
         assert b"token=" not in page
 
         for fmt in ("srt", "txt", "docx"):

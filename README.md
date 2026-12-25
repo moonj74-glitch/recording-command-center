@@ -112,6 +112,10 @@ file beside the sound in `--inbox` remembers that; delete it too if you want the
   cannot preserve every manual label, replacement fails and leaves the existing
   transcript unchanged. Machine output never overrides a manual or intentionally
   cleared manual label.
+- **The page says what happened:** a transcription shows as waiting, being transcribed now, or failed with
+  its reason, and the list keeps itself up to date until it is done. A refused export or speaker name, a
+  sound file that is gone, an empty search and a lost connection are said beside the buttons. A found line
+  opens at its own time.
 - **Search:** FTS5 supports ANDed keywords and double-quoted phrases. The index
   is rebuilt only when missing or not marked ready, not on every open. FTS5
   capability is probed directly on a scratch connection — never inferred from
