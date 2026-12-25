@@ -46,8 +46,8 @@ def main(argv=None) -> int:
     sub.choices["watch"].add_argument("--interval", type=float, default=30.0, help="poll seconds (default 30)")
     sub.choices["plaud"].add_argument("--inbox", required=True, help="folder on this PC for the sound files")
     sub.choices["plaud"].add_argument("--out", required=True, help="folder for the finished transcripts")
-    sub.choices["plaud"].add_argument("--since", required=True, type=lambda d: dt.date.fromisoformat(d).isoformat(),
-                                      help="leave recordings from before this day alone (YYYY-MM-DD)")
+    sub.choices["plaud"].add_argument("--since", required=True, type=dt.datetime.fromisoformat,
+                                      help="leave recordings from before this alone (YYYY-MM-DD, or YYYY-MM-DDTHH:MM)")
     sub.choices["plaud"].add_argument("--once", action="store_true", help="single pass instead of polling")
     sub.choices["plaud"].add_argument("--interval", type=float, default=300.0, help="poll seconds (default 300)")
     sub.choices["label"].add_argument("--id", type=int, required=True, help="recording id")

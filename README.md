@@ -79,8 +79,7 @@ each into `--out`. It never asks Plaud to transcribe, so it uses no Plaud minute
 changes nothing in Plaud. `_START HERE - Plaud recordings.txt` in the same folder lists every
 transcript with its opening words, and says when it last looked and what needs attention.
 
-It needs Plaud's tool once: `npm install -g @plaud-ai/cli`, then sign in with
-`PLAUD_AUTH_MODE` set to `portal` and `plaud login`. The transcripts are as private as the
+It needs Plaud's tool once: `npm install -g @plaud-ai/cli@0.3.21`, then `plaud login`. The transcripts are as private as the
 recordings, so choose `--out` with care: everyone who can read that folder can read them.
 
 ## Implemented behavior

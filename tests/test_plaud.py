@@ -1,4 +1,5 @@
 import datetime as dt
+import json
 
 import pytest
 
@@ -9,32 +10,33 @@ from audio_fixtures import wav_bytes
 A, B, OLD = "a" * 32, "b" * 32, "c" * 32
 
 
-def listing(rows, page=1):
-    """What Plaud's tool 0.3.21 prints for `plaud files`."""
-    body = "".join(f"  {i.ljust(34)}  {n.ljust(36)}  {d.ljust(12)}  {t}\n" for i, n, d, t in rows)
-    return (f"\nFiles on this page: {len(rows)}\n\n  {'ID'.ljust(34)}  {'NAME'.ljust(36)}  {'DATE'.ljust(12)}  DURATION\n"
-            f"  {chr(0x2500) * 98}\n{body}\nPage {page}\n")
+def ms(day, clock="19:47:34"):
+    return int(dt.datetime.fromisoformat(f"{day}T{clock}").timestamp() * 1000)
 
 
-ROWS = [(A, "Walk: part 1/2 on 2026-12-20", "2026-12-24", "5m30s"), (B, "", "2026-12-24", "45s"),
-        (OLD, "Old one", "2026-12-01", "1h05m")]
+def listing(rows, after=None):
+    """The parts used of what Plaud's tool 0.3.21 prints for `plaud recordings list --json`."""
+    return json.dumps({"recordings": [{"file_id": i, "name": n, "created_at_ms": ms(d)} for i, n, d in rows],
+                       "next_cursor": after})
+
+
+SINCE = dt.datetime(2026, 12, 24)
+ROWS = [(A, "Walk: part 1/2 on 2026-12-20", "2026-12-25"), (B, "", "2026-12-24"), (OLD, "Old one", "2026-12-01")]
 
 
 class Fake:
-    def __init__(self, rows=ROWS):
-        self.rows, self.no_sound, self.calls = rows, set(), []
+    def __init__(self, rows=ROWS, cut=None):
+        self.rows, self.cut, self.no_sound, self.calls = rows, cut, set(), []
 
     def __call__(self, *args):
         self.calls.append(args)
-        if args[0] == "files":
+        if args[1] == "list":
             return listing(self.rows)
-        if args[1] in self.no_sound:
-            return "Audio not available for this recording.\n"
-        return f"\nAudio Download URL:\n\nhttps://example.test/{args[1]}?sig=SECRET\n\nNote: This URL expires in 24 hours.\n\n"
-
-
-def download(url, part):
-    part.write_bytes(wav_bytes(ord(url.split("/")[-1][0])))
+        if args[2] in self.no_sound:
+            raise RuntimeError("Plaud's tool stopped: NOT_FOUND")
+        with open(args[args.index("--output") + 1], "xb") as f:
+            f.write(wav_bytes(ord(args[2][0]))[:self.cut])
+        return "{}"
 
 
 @pytest.fixture
@@ -52,8 +54,7 @@ def words(path, threads):
 
 
 def go(place, run, **kw):
-    kw = {"download": download, **kw}
-    return plaud.one_pass(*place, "2026-12-24", kw.pop("transcriber", words), run=run, **kw)
+    return plaud.one_pass(*place, SINCE, kw.pop("transcriber", words), run=run, **kw)
 
 
 def texts(out):
@@ -64,24 +65,24 @@ def test_new_recordings_become_text_files_once_and_old_ones_are_left_alone(place
     store, inbox, out = place
     run = Fake()
     assert go(place, run) == []
-    assert texts(out) == [f"2026-12-24 - Recording [{B}].txt",
-                          f"2026-12-24 - Walk- part 1-2 on 2026-12-20 [{A}].txt"]
+    assert texts(out) == [f"2026-12-24 19-47-34 [{B}].txt",
+                          f"2026-12-25 19-47-34 - Walk- part 1-2 on 2026-12-20 [{A}].txt"]
     assert "a thought about the river" in (out / texts(out)[0]).read_text(encoding="utf-8")
     assert "Everything found so far is transcribed" in (out / plaud.STATUS).read_text(encoding="utf-8")
     run.calls.clear()
     assert go(place, run) == []
-    assert [c[0] for c in run.calls] == ["files"]  # nothing fetched twice
+    assert [c[1] for c in run.calls] == ["list"]  # nothing fetched twice
     assert len(texts(out)) == 2
 
 
 def test_a_recording_named_by_its_time_keeps_that_name_and_can_be_found_by_topic(place):
     store, inbox, out = place
-    go(place, Fake([(A, "2026-12-24 19:47:34", "2026-12-24", "25m4s")]))
+    go(place, Fake([(A, "2026-12-24 19:47:34", "2026-12-24")]))
     assert texts(out) == [f"2026-12-24 19-47-34 [{A}].txt"]
     listing_text = (out / plaud.STATUS).read_text(encoding="utf-8")
     assert f"2026-12-24 19-47-34 [{A}].txt" in listing_text and "a thought about the river" in listing_text
     # Plaud gives it a title later: still the same recording, not a second copy.
-    go(place, Fake([(A, "12-24 Planning Session: Website", "2026-12-24", "25m4s")]))
+    go(place, Fake([(A, "12-24 Planning Session: Website", "2026-12-24")]))
     assert len(texts(out)) == 1
 
 
@@ -102,7 +103,7 @@ def test_a_finished_one_is_filed_before_the_next_one_starts(place):
 def test_only_reading_commands_are_ever_sent_to_plaud(place):
     run = Fake()
     go(place, run)
-    assert {c[0] for c in run.calls} == {"files", "audio"}
+    assert {c[:2] for c in run.calls} == {("recordings", "list"), ("recordings", "get")}
 
 
 def test_a_recording_without_sound_waits_and_comes_in_later(place):
@@ -120,8 +121,8 @@ def test_a_recording_without_sound_waits_and_comes_in_later(place):
 
 def test_half_a_download_is_never_kept_or_transcribed(place):
     store, inbox, out = place
-    problems = go(place, Fake(), download=lambda u, p: p.write_bytes(wav_bytes()[:-10]))
-    assert len(problems) == 2 and "SECRET" not in str(problems)
+    problems = go(place, Fake(cut=-10))
+    assert len(problems) == 2
     assert list(inbox.iterdir()) == [] and texts(out) == []
 
 
@@ -162,24 +163,16 @@ def test_signed_out_is_reported_and_sound_already_here_is_still_done(place):
     assert texts(out) == [f"2026-12-24 - Here [{A}].txt"]
 
 
-def test_an_unknown_list_is_refused_instead_of_read_as_empty():
+@pytest.mark.parametrize("text", ["Files on this page: 2", '{"items": []}', "[]", listing([("../x", "n", "2026-12-24")])])
+def test_an_unknown_list_is_refused_instead_of_read_as_empty(text):
     with pytest.raises(RuntimeError, match="does not know"):
-        plaud.list_recordings("2026-12-24", lambda *a: "Files on this page: 2\n\n  something else\n")
+        plaud.list_recordings(SINCE, lambda *a: text)
 
 
-def test_every_page_is_read_until_the_day_is_passed(monkeypatch):
-    monkeypatch.setattr(plaud, "PAGE", 2)
-    pages = {"1": [(A, "one", "2026-12-26", "1s"), (B, "two", "2026-12-25", "1s")],
-             "2": [("d" * 32, "three", "2026-12-24", "1s"), (OLD, "old", "2026-12-01", "1s")],
-             "3": [("e" * 32, "older", "2026-11-01", "1s"), ("f" * 32, "older", "2026-11-01", "1s")]}
-    asked = []
-
-    def run(*args):
-        asked.append(args[2])
-        return listing(pages[args[2]])
-
-    assert [r["name"] for r in plaud.list_recordings("2026-12-24", run)] == ["one", "two", "three"]
-    assert asked == ["1", "2", "3"]
+def test_every_page_is_read():
+    pages = {None: listing([(A, "one", "2026-12-26"), (OLD, "old", "2026-12-01")], "next"), "next": listing([(B, "two", "2026-12-24")])}
+    found = plaud.list_recordings(SINCE, lambda *a: pages[a[a.index("--cursor") + 1] if "--cursor" in a else None])
+    assert [r["name"] for r in found] == ["one", "two"]
 
 
 def test_status_is_rewritten_only_when_something_changed(tmp_path):
@@ -191,21 +184,15 @@ def test_status_is_rewritten_only_when_something_changed(tmp_path):
     assert "after 20:00" in (tmp_path / plaud.STATUS).read_text(encoding="utf-8")
 
 
-def test_the_tool_is_run_with_the_sign_in_that_gives_sound(tmp_path, monkeypatch):
-    seen = {}
-
+@pytest.mark.parametrize("code, said", [(2, "sign-in"), (1, "stopped: RATE_LIMITED$")])
+def test_what_went_wrong_is_said_without_private_details(monkeypatch, code, said):
     class Done:
-        returncode, stdout, stderr = 2, "", ""
-
-    def fake_run(cmd, **kw):
-        seen.update(cmd=cmd, env=kw["env"])
-        return Done
+        returncode, stdout, stderr = code, "", "x [RATE_LIMITED] https://example.test/?sig=SECRET"
 
     monkeypatch.setattr(plaud.shutil, "which", lambda name: "plaud.cmd")
-    monkeypatch.setattr(plaud.subprocess, "run", fake_run)
-    with pytest.raises(RuntimeError, match="sign-in"):
-        plaud.run_plaud("files")
-    assert seen["cmd"] == ["plaud.cmd", "files"] and seen["env"]["PLAUD_AUTH_MODE"] == "portal"
+    monkeypatch.setattr(plaud.subprocess, "run", lambda cmd, **kw: Done)
+    with pytest.raises(RuntimeError, match=said):
+        plaud.run_plaud("recordings", "list")
 
 
 def test_it_will_not_start_where_transcription_is_missing(place, monkeypatch):
@@ -214,5 +201,5 @@ def test_it_will_not_start_where_transcription_is_missing(place, monkeypatch):
     monkeypatch.setattr(rcc.transcribe, "model_ready", lambda: True)
     monkeypatch.setattr(plaud.importlib.util, "find_spec", lambda name: None)
     with pytest.raises(RuntimeError, match="not installed"):
-        plaud.follow(store, inbox, out, "2026-12-24", once=True)
+        plaud.follow(store, inbox, out, SINCE, once=True)
     assert store.list_recordings() == [] and list(out.iterdir()) == []

@@ -8,13 +8,13 @@ from __future__ import annotations
 
 import datetime as dt
 import importlib.util
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
 import time
-import urllib.request
 from pathlib import Path
 
 from .audio_validation import validate_audio_file
@@ -24,11 +24,11 @@ from .server import AUDIO_EXTS
 from .watcher import scan_inbox
 
 SIGN_IN = "Plaud needs a sign-in on this PC: run  plaud login"
+UNKNOWN = "Plaud's list came back in a form this program does not know; nothing was skipped"
 STATUS = "_START HERE - Plaud recordings.txt"
 PAGE = 100
 OPENING = 30  # words shown in the list, enough to tell the topic
 SETTLE = 5  # seconds between the two looks scan_inbox needs
-_ROW = re.compile(r"^  (?P<id>[A-Za-z0-9_-]+) +(?P<name>.*?) +(?P<date>\d{4}-\d\d-\d\d) +(?P<length>\S+)\s*$")
 
 
 def run_plaud(*args: str) -> str:
@@ -36,42 +36,37 @@ def run_plaud(*args: str) -> str:
     exe = shutil.which("plaud")
     if not exe:
         raise RuntimeError("Plaud's own tool is not installed on this PC")
-    # "portal" is the sign-in whose commands give the sound file; the other kind refuses them.
-    env = {**os.environ, "PLAUD_AUTH_MODE": "portal", "PLAUD_TELEMETRY_DISABLED": "1", "NO_COLOR": "1"}
+    env = {**os.environ, "PLAUD_TELEMETRY_DISABLED": "1", "NO_COLOR": "1"}
     done = subprocess.run([exe, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                          timeout=180, env=env, stdin=subprocess.DEVNULL,
+                          timeout=1800 if "--output" in args else 180, env=env, stdin=subprocess.DEVNULL,
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if done.returncode == 2:
         raise RuntimeError(SIGN_IN)
     if done.returncode:
-        raise RuntimeError(f"Plaud's tool stopped with code {done.returncode}: {done.stderr.strip()[:200]}")
+        # Only its short code: this line ends up in the shared folder.
+        why = re.search(r"\[([A-Z_]+)\]", done.stderr)
+        raise RuntimeError(f"Plaud's tool stopped: {why[1] if why else f'code {done.returncode}'}")
     return done.stdout
 
 
-def list_recordings(since: str, run=run_plaud) -> list[dict]:
-    """Every recording dated `since` or later."""
-    found, page = {}, 1
+def list_recordings(since: dt.datetime, run=run_plaud) -> list[dict]:
+    """Every recording made at `since` or later, as id, name and time."""
+    start, found, cursor = int(since.timestamp() * 1000), {}, []
     while True:
-        text = run("files", "--page", str(page), "--page-size", str(PAGE))
-        rows = [m.groupdict() for m in map(_ROW.match, text.splitlines()) if m]
-        count = re.search(r"Files on this page: (\d+)", text)
-        if not count or int(count[1]) != len(rows):
-            raise RuntimeError("Plaud's list came back in a form this program does not know; nothing was skipped")
-        found.update((r["id"], r) for r in rows if r["date"] >= since)
-        # shortcut: Plaud lists newest first, so a page with nothing new enough is the last one worth reading.
-        if len(rows) < PAGE or all(r["date"] < since for r in rows):
+        try:
+            page = json.loads(run("recordings", "list", "--json", "--limit", str(PAGE), "--start-date", str(start), *cursor))
+            for r in page["recordings"]:
+                if not re.fullmatch(r"[A-Za-z0-9_-]+", r["file_id"]):
+                    raise ValueError(r["file_id"])
+                if r["created_at_ms"] >= start:
+                    made = dt.datetime.fromtimestamp(r["created_at_ms"] / 1000)
+                    found[r["file_id"]] = {"id": r["file_id"], "name": r["name"] or "", "made": f"{made:%Y-%m-%d %H-%M-%S}"}
+            after = page["next_cursor"] if page["recordings"] else None
+        except (ValueError, KeyError, TypeError):
+            raise RuntimeError(UNKNOWN) from None
+        if not after:
             return list(found.values())
-        page += 1
-
-
-def _download(url: str, part: Path) -> None:
-    with urllib.request.urlopen(url, timeout=120) as reply, part.open("wb") as out:
-        if not reply.url.startswith("https://"):
-            raise RuntimeError("the sound file was not offered over a secure link")
-        shutil.copyfileobj(reply, out, 1024 * 1024)
-        expected = reply.headers.get("Content-Length")
-    if expected and part.stat().st_size != int(expected):
-        raise RuntimeError("the download was cut short")
+        cursor = ["--cursor", after]
 
 
 def _kind(path: Path) -> str:
@@ -85,20 +80,17 @@ def _kind(path: Path) -> str:
     raise RuntimeError("the downloaded file is not a complete sound file of a known type")
 
 
-def fetch(rec: dict, inbox: Path, run=run_plaud, download=_download) -> Path | None:
+def fetch(rec: dict, inbox: Path, run=run_plaud) -> Path | None:
     """Bring one recording's sound into the inbox. None when it is already there."""
     if any(p.stem.endswith(f"[{rec['id']}]") for p in inbox.iterdir()):
         return None
-    text = run("audio", rec["id"])
-    url = re.search(r"^https://\S+", text, re.M)
-    if not url:
-        raise RuntimeError("Plaud has no sound file for it yet")
-    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", rec["name"]).strip(" .") or "Recording"
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", rec["name"]).strip(" .")[:80].strip(" .")
+    if not name.startswith(rec["made"]):  # Plaud's own first name is already the date and time
+        name = f"{rec['made']} - {name}" if name else rec["made"]
     part = inbox / f"{rec['id']}.part"
+    part.unlink(missing_ok=True)  # Plaud's tool will not write over a file
     try:
-        download(url[0], part)
-        if not name.startswith(rec["date"]):  # Plaud's own first name is already the date and time
-            name = f"{rec['date']} - {name}"
+        run("recordings", "get", rec["id"], "--output", str(part))
         final = inbox / f"{name} [{rec['id']}]{_kind(part)}"
         os.replace(part, final)
     finally:
@@ -153,8 +145,8 @@ def resume_interrupted(store, inbox: Path) -> None:
             store.set_status(rec["id"], "new")
 
 
-def one_pass(store, inbox: Path, out: Path, since: str, transcriber, *, threads: int = 2,
-             run=run_plaud, download=_download) -> list[str]:
+def one_pass(store, inbox: Path, out: Path, since: dt.datetime, transcriber, *, threads: int = 2,
+             run=run_plaud) -> list[str]:
     """Fetch, transcribe and file whatever is new. One bad recording never stops the others."""
     problems = []
     try:
@@ -164,9 +156,9 @@ def one_pass(store, inbox: Path, out: Path, since: str, transcriber, *, threads:
         problems.append(str(exc))
     for rec in recordings:
         try:
-            fetch(rec, inbox, run, download)
+            fetch(rec, inbox, run)
         except Exception as exc:
-            problems.append(f"{rec['date']} - {rec['name']}: {exc}; it will be tried again")
+            problems.append(f"{rec['made']}: {exc}; it will be tried again")
 
     def report(busy: Path | None = None) -> list[str]:
         listed, failed = file_transcripts(store, inbox, out)
@@ -188,7 +180,7 @@ def one_pass(store, inbox: Path, out: Path, since: str, transcriber, *, threads:
     return report()
 
 
-def follow(store, inbox: Path, out: Path, since: str, *, once: bool = False, interval: float = 300.0,
+def follow(store, inbox: Path, out: Path, since: dt.datetime, *, once: bool = False, interval: float = 300.0,
            threads: int = 2) -> list[str]:
     from .transcribe import model_ready, transcribe_file
     if not model_ready() or not importlib.util.find_spec("faster_whisper"):
