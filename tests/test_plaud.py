@@ -74,6 +74,31 @@ def test_new_recordings_become_text_files_once_and_old_ones_are_left_alone(place
     assert len(texts(out)) == 2
 
 
+def test_a_recording_named_by_its_time_keeps_that_name_and_can_be_found_by_topic(place):
+    store, inbox, out = place
+    go(place, Fake([(A, "2026-12-24 19:47:34", "2026-12-24", "25m4s")]))
+    assert texts(out) == [f"2026-12-24 19-47-34 [{A}].txt"]
+    listing_text = (out / plaud.STATUS).read_text(encoding="utf-8")
+    assert f"2026-12-24 19-47-34 [{A}].txt" in listing_text and "a thought about the river" in listing_text
+    # Plaud gives it a title later: still the same recording, not a second copy.
+    go(place, Fake([(A, "12-24 Planning Session: Website", "2026-12-24", "25m4s")]))
+    assert len(texts(out)) == 1
+
+
+def test_a_finished_one_is_filed_before_the_next_one_starts(place):
+    store, inbox, out = place
+    seen = []
+
+    def slow(path, threads):
+        seen.append((texts(out), (out / plaud.STATUS).read_text(encoding="utf-8")))
+        return words(path, threads)
+
+    go(place, Fake(), transcriber=slow)
+    assert [len(files) for files, _ in seen] == [0, 1]
+    assert "Being transcribed now" in seen[1][1] and "Everything found" not in seen[1][1]
+    assert "Being transcribed now" not in (out / plaud.STATUS).read_text(encoding="utf-8")
+
+
 def test_only_reading_commands_are_ever_sent_to_plaud(place):
     run = Fake()
     go(place, run)
@@ -158,11 +183,11 @@ def test_every_page_is_read_until_the_day_is_passed(monkeypatch):
 
 
 def test_status_is_rewritten_only_when_something_changed(tmp_path):
-    plaud.write_status(tmp_path, [], dt.datetime(2026, 12, 24, 19, 5))
+    plaud.write_status(tmp_path, [], [], dt.datetime(2026, 12, 24, 19, 5))
     first = (tmp_path / plaud.STATUS).stat().st_mtime_ns
-    plaud.write_status(tmp_path, [], dt.datetime(2026, 12, 24, 19, 55))
+    plaud.write_status(tmp_path, [], [], dt.datetime(2026, 12, 24, 19, 55))
     assert (tmp_path / plaud.STATUS).stat().st_mtime_ns == first
-    plaud.write_status(tmp_path, [], dt.datetime(2026, 12, 24, 20, 5))
+    plaud.write_status(tmp_path, [], [], dt.datetime(2026, 12, 24, 20, 5))
     assert "after 20:00" in (tmp_path / plaud.STATUS).read_text(encoding="utf-8")
 
 
