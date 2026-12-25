@@ -1,0 +1,192 @@
+"""New Plaud recordings -> sound file -> local transcript -> one shared text folder.
+
+Uses Plaud's own command-line tool (npm @plaud-ai/cli) only to list recordings and
+fetch their sound. It never asks Plaud to transcribe, so no Plaud minutes are used.
+Nothing in Plaud is changed, and nothing is uploaded. Claude, 2026-12-24.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import importlib.util
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+from .audio_validation import validate_audio_file
+from .database_lock import DatabaseLock
+from .export import render
+from .server import AUDIO_EXTS
+from .watcher import scan_inbox
+
+SIGN_IN = "Plaud needs a sign-in on this PC: run  plaud login"
+STATUS = "_STATUS - Plaud recordings.txt"
+PAGE = 100
+SETTLE = 5  # seconds between the two looks scan_inbox needs
+_ROW = re.compile(r"^  (?P<id>[A-Za-z0-9_-]+) +(?P<name>.*?) +(?P<date>\d{4}-\d\d-\d\d) +(?P<length>\S+)\s*$")
+
+
+def run_plaud(*args: str) -> str:
+    """Run Plaud's tool and return what it printed."""
+    exe = shutil.which("plaud")
+    if not exe:
+        raise RuntimeError("Plaud's own tool is not installed on this PC")
+    # "portal" is the sign-in whose commands give the sound file; the other kind refuses them.
+    env = {**os.environ, "PLAUD_AUTH_MODE": "portal", "PLAUD_TELEMETRY_DISABLED": "1", "NO_COLOR": "1"}
+    done = subprocess.run([exe, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          timeout=180, env=env, stdin=subprocess.DEVNULL,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if done.returncode == 2:
+        raise RuntimeError(SIGN_IN)
+    if done.returncode:
+        raise RuntimeError(f"Plaud's tool stopped with code {done.returncode}: {done.stderr.strip()[:200]}")
+    return done.stdout
+
+
+def list_recordings(since: str, run=run_plaud) -> list[dict]:
+    """Every recording dated `since` or later."""
+    found, page = {}, 1
+    while True:
+        text = run("files", "--page", str(page), "--page-size", str(PAGE))
+        rows = [m.groupdict() for m in map(_ROW.match, text.splitlines()) if m]
+        count = re.search(r"Files on this page: (\d+)", text)
+        if not count or int(count[1]) != len(rows):
+            raise RuntimeError("Plaud's list came back in a form this program does not know; nothing was skipped")
+        found.update((r["id"], r) for r in rows if r["date"] >= since)
+        # shortcut: Plaud lists newest first, so a page with nothing new enough is the last one worth reading.
+        if len(rows) < PAGE or all(r["date"] < since for r in rows):
+            return list(found.values())
+        page += 1
+
+
+def _download(url: str, part: Path) -> None:
+    with urllib.request.urlopen(url, timeout=120) as reply, part.open("wb") as out:
+        if not reply.url.startswith("https://"):
+            raise RuntimeError("the sound file was not offered over a secure link")
+        shutil.copyfileobj(reply, out, 1024 * 1024)
+        expected = reply.headers.get("Content-Length")
+    if expected and part.stat().st_size != int(expected):
+        raise RuntimeError("the download was cut short")
+
+
+def _kind(path: Path) -> str:
+    """The sound type, from the file itself; a damaged or half file matches none."""
+    for ext in AUDIO_EXTS:
+        try:
+            validate_audio_file(path, ext, path.stat().st_size)
+            return ext
+        except ValueError:
+            continue
+    raise RuntimeError("the downloaded file is not a complete sound file of a known type")
+
+
+def fetch(rec: dict, inbox: Path, run=run_plaud, download=_download) -> Path | None:
+    """Bring one recording's sound into the inbox. None when it is already there."""
+    if any(p.stem.endswith(f"[{rec['id']}]") for p in inbox.iterdir()):
+        return None
+    text = run("audio", rec["id"])
+    url = re.search(r"^https://\S+", text, re.M)
+    if not url:
+        raise RuntimeError("Plaud has no sound file for it yet")
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", rec["name"]).strip(" .") or "Recording"
+    part = inbox / f"{rec['id']}.part"
+    try:
+        download(url[0], part)
+        final = inbox / f"{rec['date']} - {name} [{rec['id']}]{_kind(part)}"
+        os.replace(part, final)
+    finally:
+        part.unlink(missing_ok=True)
+    return final
+
+
+def file_transcripts(store, inbox: Path, out: Path) -> list[str]:
+    """Write each finished transcript once. Returns a line for every one that failed."""
+    problems = []
+    for rec in store.list_recordings():
+        path = Path(rec["path"])
+        if path.parent != inbox:
+            continue
+        if rec["status"] in ("error", "changed"):
+            problems.append(f"{path.stem}: could not be transcribed; the sound file is safe on the PC")
+        if rec["status"] != "transcribed":
+            continue
+        target = out / f"{path.stem}.txt"
+        if target.exists():
+            continue
+        data, _ = render("txt", rec, store.segments(rec["id"]))
+        part = target.with_suffix(".part")
+        part.write_bytes(data)
+        os.replace(part, target)
+    return problems
+
+
+def write_status(out: Path, problems: list[str], now: dt.datetime) -> None:
+    """One small file every AI can read. The hour is enough, and saves an upload every few minutes."""
+    lines = ["PLAUD RECORDINGS - is it working?",
+             f"Last check: {now:%Y-%m-%d}, in the hour after {now:%H}:00. If that is old, the PC or the program is off.",
+             "", *(["Needs attention:", *(f"- {p}" for p in problems)] if problems else ["Everything found so far is transcribed."])]
+    data = ("\r\n".join(lines) + "\r\n").encode("utf-8")
+    target = out / STATUS
+    if not target.exists() or target.read_bytes() != data:
+        target.write_bytes(data)
+
+
+def resume_interrupted(store, inbox: Path) -> None:
+    """The PC went off mid-transcription: do that one again, since nobody is there to press a button."""
+    for rec in store.list_recordings():
+        if rec["status"] == "transcribing" and Path(rec["path"]).parent == inbox:
+            store.set_status(rec["id"], "new")
+
+
+def one_pass(store, inbox: Path, out: Path, since: str, transcriber, *, threads: int = 2,
+             run=run_plaud, download=_download) -> list[str]:
+    """Fetch, transcribe and file whatever is new. One bad recording never stops the others."""
+    problems = []
+    try:
+        recordings = list_recordings(since, run)
+    except Exception as exc:
+        recordings = []
+        problems.append(str(exc))
+    for rec in recordings:
+        try:
+            fetch(rec, inbox, run, download)
+        except Exception as exc:
+            problems.append(f"{rec['date']} - {rec['name']}: {exc}; it will be tried again")
+    errors, pending = [], {}
+    scan_inbox(store, inbox, pending=pending, errors=errors)
+    if pending:
+        time.sleep(SETTLE)
+        scan_inbox(store, inbox, transcriber=transcriber, transcribe=True, threads=threads,
+                   pending=pending, errors=errors)
+    for error in errors:
+        print(error, file=sys.stderr)
+    problems += file_transcripts(store, inbox, out)
+    write_status(out, problems, dt.datetime.now())
+    return problems
+
+
+def follow(store, inbox: Path, out: Path, since: str, *, once: bool = False, interval: float = 300.0,
+           threads: int = 2) -> list[str]:
+    from .transcribe import model_ready, transcribe_file
+    if not model_ready() or not importlib.util.find_spec("faster_whisper"):
+        # Said before anything is fetched: a recording marked as failed is not tried again by itself.
+        raise RuntimeError("local transcription is not installed in this Python")
+    try:
+        lock = DatabaseLock(inbox).acquire()
+    except RuntimeError:
+        raise RuntimeError("the Plaud program is already running") from None
+    try:
+        resume_interrupted(store, inbox)
+        while True:
+            problems = one_pass(store, inbox, out, since, transcribe_file, threads=threads)
+            for problem in problems:
+                print(problem, file=sys.stderr)
+            if once:
+                return problems
+            time.sleep(max(60.0, interval))
+    finally:
+        lock.release()

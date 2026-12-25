@@ -4,6 +4,7 @@
     py -m rcc add --db recordings.db --audio C:\\...\\rec.wav [--run]
     py -m rcc search --db recordings.db --q "keyword"
     py -m rcc stats --db recordings.db
+    py -m rcc plaud --db recordings.db --inbox C:\\...\\sound --out C:\\...\\transcripts --since 2026-12-24
     py -m rcc backup --db recordings.db --out C:\\...\\recordings-backup.db
 
 No cloud API is used. Phone access goes over LAN/Tailscale only when explicitly
@@ -13,6 +14,7 @@ installed local-tape-transcriber package. Vibe Computer Code.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import os
 import sys
@@ -35,13 +37,19 @@ def main(argv=None) -> int:
     p.add_argument("--version", action="version", version=f"rcc {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    for name in ("serve", "add", "search", "stats", "export", "label", "watch", "backup"):
+    for name in ("serve", "add", "search", "stats", "export", "label", "watch", "backup", "plaud"):
         sp = sub.add_parser(name)
         sp.add_argument("--db", required=True, help="path to the SQLite database file")
     sub.choices["watch"].add_argument("--inbox", required=True, help="folder to poll for new audio exports")
     sub.choices["watch"].add_argument("--run", action="store_true", help="also transcribe new files on local CPU")
     sub.choices["watch"].add_argument("--once", action="store_true", help="single pass instead of polling")
     sub.choices["watch"].add_argument("--interval", type=float, default=30.0, help="poll seconds (default 30)")
+    sub.choices["plaud"].add_argument("--inbox", required=True, help="folder on this PC for the sound files")
+    sub.choices["plaud"].add_argument("--out", required=True, help="folder for the finished transcripts")
+    sub.choices["plaud"].add_argument("--since", required=True, type=lambda d: dt.date.fromisoformat(d).isoformat(),
+                                      help="leave recordings from before this day alone (YYYY-MM-DD)")
+    sub.choices["plaud"].add_argument("--once", action="store_true", help="single pass instead of polling")
+    sub.choices["plaud"].add_argument("--interval", type=float, default=300.0, help="poll seconds (default 300)")
     sub.choices["label"].add_argument("--id", type=int, required=True, help="recording id")
     sub.choices["label"].add_argument("--seg", type=int, required=True,
                                       help="segment index (0-based, in time order)")
@@ -95,6 +103,19 @@ def main(argv=None) -> int:
         n = watch_inbox(store, inbox, transcribe=a.run, once=a.once, interval=a.interval)
         print(json.dumps({"new_recordings": n}))
         return 0
+    if a.cmd == "plaud":
+        from .plaud import follow
+        inbox = t.approved(a.inbox, exists=True, folder=True)
+        out = t.approved(a.out, exists=True, folder=True)
+        try:
+            return 1 if follow(store, inbox, out, a.since, once=a.once, interval=a.interval) else 0
+        except KeyboardInterrupt:
+            return 0
+        except RuntimeError as exc:
+            print(f"rcc plaud: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            store.close()
     if a.cmd == "label":
         store.set_speaker(a.id, a.seg, a.speaker)
         print(json.dumps({"ok": True, "speakers": store.speakers(a.id)}))

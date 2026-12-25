@@ -49,6 +49,7 @@ rcc serve --db C:\...\recordings.db --host 0.0.0.0 --token SOMETHING_SECRET
 # or set RCC_TOKEN first and leave --token out, so other programs on the PC can't see the password
 rcc add   --db C:\...\recordings.db --audio C:\...\rec.wav [--run]
 rcc watch --db C:\...\recordings.db --inbox C:\...\PLAUD-exports [--run] [--once]
+rcc plaud --db C:\...\recordings.db --inbox C:\...\sound --out C:\...\transcripts --since 2026-12-24 [--once]
 rcc search --db C:\...\recordings.db --q "keyword"
 rcc stats --db C:\...\recordings.db
 rcc backup --db C:\...\recordings.db --out C:\...\recordings-backup.db
@@ -69,6 +70,18 @@ must be same-origin; cross-origin POSTs are refused. Expected startup refusals
 (a second portal on one database, a port already bound, a database whose
 initialization is blocked by another writer) are reported as concise CLI errors
 with a nonzero exit code, never as tracebacks.
+
+## New Plaud recordings, by themselves
+
+`rcc plaud` looks every five minutes for recordings made on or after `--since`, fetches
+their sound with Plaud's own tool, transcribes them on this PC and writes one text file
+each into `--out`. It never asks Plaud to transcribe, so it uses no Plaud minutes, and it
+changes nothing in Plaud. `_STATUS - Plaud recordings.txt` in the same folder says when it
+last looked and what needs attention.
+
+It needs Plaud's tool once: `npm install -g @plaud-ai/cli`, then sign in with
+`PLAUD_AUTH_MODE` set to `portal` and `plaud login`. The transcripts are as private as the
+recordings, so choose `--out` with care: everyone who can read that folder can read them.
 
 ## Implemented behavior
 
