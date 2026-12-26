@@ -48,7 +48,10 @@ def run_plaud(*args: str) -> str:
         if os.name == "nt":  # plaud.cmd starts another program, and that one has to stop too
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(tool.pid)], capture_output=True, creationflags=no_window)
         tool.kill()
-        tool.communicate()
+        try:
+            tool.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            pass  # something it started still holds its output; the next recording must not wait for that
         raise RuntimeError("Plaud's tool took too long and was stopped") from None
     if tool.returncode == 2:
         raise RuntimeError(SIGN_IN)
@@ -150,7 +153,7 @@ def file_transcripts(store, inbox: Path, out: Path) -> tuple[list[str], list[str
                 problems.append(f"{path.stem}: the same sound was uploaded to Recording Command Center and could not be "
                                 "transcribed there; the sound file is safe on the PC")
             elif source["status"] != "transcribed":
-                listed.append(f"{path.stem}\r\n    (the same sound was uploaded to Recording Command Center and is not transcribed there yet)")
+                problems.append(f"{path.stem}: the same sound was uploaded to Recording Command Center and is not transcribed there yet")
         if source["status"] != "transcribed":
             continue
         target = out / f"{path.stem}.txt"

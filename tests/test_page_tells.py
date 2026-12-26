@@ -63,7 +63,7 @@ def test_a_found_line_opens_at_its_time_and_nothing_found_says_so(portal):
     page, gate, _, _, _ = portal
     gate.set()
     page.get_by_role("button", name="transcribe").click()
-    page.wait_for_function("!document.querySelector('#list').innerText.match(/waiting|being/)", timeout=12_000)
+    shows(page, "#list", " transcribed")
     page.fill("#q", "zeppelin")
     page.press("#q", "Enter")
     shows(page, "#segs", "Nothing found for")
@@ -78,7 +78,7 @@ def test_a_missing_file_a_refused_name_and_a_lost_connection_are_said(portal):
     page, gate, _, audio, server = portal
     gate.set()
     page.get_by_role("button", name="transcribe").click()
-    page.wait_for_function("!document.querySelector('#list').innerText.match(/waiting|being/)", timeout=12_000)
+    shows(page, "#list", " transcribed")
     audio.unlink()
     page.get_by_role("button", name="open").click()
     shows(page, "#msg", "The sound of Lantern Road.wav could not be opened")

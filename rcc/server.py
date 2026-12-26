@@ -163,9 +163,10 @@ const play = told(async (id, at) => { const d = await j('/api/recordings/'+id);
   $('sound').src = '/api/recordings/'+id+'/audio'; }
  if (at !== undefined) $('sound').currentTime = at;
  $('lines').innerHTML = d.segments.map(s => `<button class="ts at" data-t=${s.start} title="play from here">[${s.start.toFixed(1)}]</button> <button class="ts who" title="name the speaker of this line">speaker</button> ${(s.speaker?esc(s.speaker)+': ':'')}${esc(s.text)}`).join('\\n') || 'No transcript yet.';
+ const who = document.querySelectorAll('#lines .who');
  document.querySelectorAll('#lines .at').forEach((a, i) => { a.onclick = () => {
    const au = $('sound'); au.currentTime = +a.dataset.t; au.play().catch(() => {}); };
-   a.ondblclick = document.querySelectorAll('#lines .who')[i].onclick = told(async () => { const name = prompt('Speaker for this line:', d.segments[i].speaker || '');
+   a.ondblclick = who[i].onclick = told(async () => { const name = prompt('Speaker for this line:', d.segments[i].speaker || '');
      if (name === null) return;
      await j('/api/recordings/'+id+'/speaker', {method:'POST',
        headers:{'Content-Type':'application/json'}, body: JSON.stringify({index: i, speaker: name})});

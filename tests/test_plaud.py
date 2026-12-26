@@ -280,4 +280,4 @@ def test_the_same_sound_failed_in_the_portal_needs_attention(place, tmp_path, st
     go(place, Fake(ROWS[:1]))
     said = (out / plaud.STATUS).read_text(encoding="utf-8")
     assert ("could not be transcribed there" in said) == attention and ("not transcribed there yet" in said) != attention
-    assert ("Everything found so far is transcribed" in said) != attention
+    assert "Everything found so far is transcribed" not in said  # it is not, whether it failed or still waits

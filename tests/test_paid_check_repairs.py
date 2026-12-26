@@ -31,6 +31,23 @@ def test_a_stalled_plaud_tool_is_stopped_with_everything_it_started(tmp_path, mo
     assert time.monotonic() - began < 15
 
 
+def test_a_program_that_plaud_left_behind_does_not_stop_the_loop(monkeypatch):
+    class Stuck:
+        pid, returncode = 0, None
+
+        def communicate(self, timeout=None):
+            assert timeout, "this would wait for ever"
+            raise subprocess.TimeoutExpired("plaud", timeout)
+
+        def kill(self):
+            pass
+    monkeypatch.setattr(plaud.shutil, "which", lambda name: "plaud")
+    monkeypatch.setattr(plaud.subprocess, "Popen", lambda *a, **k: Stuck())
+    monkeypatch.setattr(plaud.subprocess, "run", lambda *a, **k: None)
+    with pytest.raises(RuntimeError, match="took too long"):
+        plaud.run_plaud("recordings", "list")
+
+
 def test_a_recording_added_again_is_new_when_the_first_copy_is_gone(tmp_path):
     store = Store(tmp_path / "db.sqlite")
     rows = {}
@@ -54,8 +71,10 @@ def test_a_plaud_recording_already_in_the_portal_gets_its_text_too(place, tmp_pa
     for file in (tmp_path / "x.wav", inbox / "y.wav"):
         file.write_bytes(wav_bytes(1))
         store.add_recording(file.name, file, sha256_file(file))
-    listed, _ = plaud.file_transcripts(store, inbox, out)
-    assert "not transcribed there yet" in listed[0] and not (out / "y.txt").exists()
+    listed, waiting = plaud.file_transcripts(store, inbox, out)
+    assert "not transcribed there yet" in waiting[0] and not (out / "y.txt").exists()
+    plaud.write_status(out, listed, waiting, plaud.dt.datetime(2026, 12, 26, 9))
+    assert "Everything found so far" not in (out / plaud.STATUS).read_text(encoding="utf-8")
     store.replace_segments(1, LINES)
     store.set_status(1, "transcribed")
     listed, _ = plaud.file_transcripts(store, inbox, out)
