@@ -172,7 +172,7 @@ const play = told(async (id, at) => { const d = await j('/api/recordings/'+id);
      play(id); }); }); });
 const tr = told(async (id) => { say('queueing local transcription...');
  const d = await j('/api/recordings/'+id+'/transcribe?run=1', {method:'POST'});
- say('transcription ' + d.state); await load(); });
+ say('transcription ' + d.state); busy = true; await load(); });     // so a lost first answer is asked for again
 const search = told(async () => { const q = $('q').value.trim(); if (!q) return load();
  const rs = await j('/api/search?q='+encodeURIComponent(q)); open_ = 0;
  $('segs').innerHTML = rs.map(s => `<div><b>${esc(s.filename)}</b> <button class=ts data-id=${s.recording_id} data-t=${s.start}>[${s.start.toFixed(1)}]</button> ${esc(s.text)}</div>`).join('')

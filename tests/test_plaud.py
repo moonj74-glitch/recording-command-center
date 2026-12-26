@@ -1,4 +1,5 @@
 import datetime as dt
+import hashlib
 import json
 import sys
 
@@ -267,3 +268,16 @@ def test_the_same_sound_twice_is_said(place, monkeypatch):
     go(place, Fake(ROWS[:2]))
     assert len(texts(out)) == 1
     assert "the same sound as another recording" in (out / plaud.STATUS).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("status, attention", [("failed", True), ("new", False)])
+def test_the_same_sound_failed_in_the_portal_needs_attention(place, tmp_path, status, attention):
+    store, inbox, out = place
+    there = tmp_path / "portal.wav"
+    there.write_bytes(wav_bytes(ord("a")))
+    rec = store.add_recording("portal.wav", there, hashlib.sha256(there.read_bytes()).hexdigest())
+    store.set_status(rec["id"], status)
+    go(place, Fake(ROWS[:1]))
+    said = (out / plaud.STATUS).read_text(encoding="utf-8")
+    assert ("could not be transcribed there" in said) == attention and ("not transcribed there yet" in said) != attention
+    assert ("Everything found so far is transcribed" in said) != attention

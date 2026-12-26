@@ -146,7 +146,10 @@ def file_transcripts(store, inbox: Path, out: Path) -> tuple[list[str], list[str
             if Path(source["path"]).parent == inbox:
                 listed.append(f"{path.stem}\r\n    (the same sound as another recording here, so it has no transcript of its own)")
                 continue
-            if source["status"] != "transcribed":
+            if source["status"] in ("error", "changed", "failed"):
+                problems.append(f"{path.stem}: the same sound was uploaded to Recording Command Center and could not be "
+                                "transcribed there; the sound file is safe on the PC")
+            elif source["status"] != "transcribed":
                 listed.append(f"{path.stem}\r\n    (the same sound was uploaded to Recording Command Center and is not transcribed there yet)")
         if source["status"] != "transcribed":
             continue

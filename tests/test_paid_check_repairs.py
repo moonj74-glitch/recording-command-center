@@ -139,6 +139,16 @@ def test_the_page_keeps_looking_after_one_lost_answer(portal):  # noqa: F811
     page.wait_for_function("document.getElementById('msg').textContent === ''")
 
 
+def test_the_page_keeps_looking_when_the_first_answer_is_lost(portal):  # noqa: F811
+    page, gate, _, _, _ = portal
+    page.route("**/api/recordings", lambda route: route.abort())
+    page.get_by_role("button", name="transcribe").click()
+    shows(page, "#msg", "not answering")
+    page.unroute("**/api/recordings")
+    gate.set()
+    shows(page, "#list", " transcribed")
+
+
 def test_a_file_over_the_limit_is_refused_before_it_is_sent(portal):  # noqa: F811
     page, *_ = portal
     sent = []
