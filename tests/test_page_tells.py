@@ -69,7 +69,7 @@ def test_a_found_line_opens_at_its_time_and_nothing_found_says_so(portal):
     shows(page, "#segs", "Nothing found for")
     page.fill("#q", "lantern")
     page.press("#q", "Enter")
-    page.locator("#segs a.ts").click()
+    page.locator("#segs .ts").click()
     shows(page, "#segs", "by the harbor")
     assert page.evaluate("document.querySelector('#segs audio').currentTime") > 0
 
@@ -84,7 +84,7 @@ def test_a_missing_file_a_refused_name_and_a_lost_connection_are_said(portal):
     shows(page, "#msg", "The sound of Lantern Road.wav could not be opened")
     page.on("dialog", lambda d: d.accept("Ada"))
     page.route("**/speaker", lambda r: r.fulfill(status=400, json={"error": "made-up refusal"}))
-    page.locator("#segs a.ts").first.dblclick()
+    page.locator("#segs .at").first.dblclick()
     shows(page, "#msg", "made-up refusal")
     page.route("**/export*", lambda r: r.fulfill(status=500, json={"error": "export failed: made-up fault"}))
     page.get_by_role("button", name="DOCX").click()

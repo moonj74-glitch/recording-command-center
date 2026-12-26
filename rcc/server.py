@@ -121,7 +121,7 @@ PAGE = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=
 <style>body{font:16px/1.4 system-ui;max-width:760px;margin:1em auto;padding:0 .5em}
 header{display:flex;gap:.5em;flex-wrap:wrap;align-items:center}
 input,button{font:inherit} .rec{border:1px solid #ccc;border-radius:8px;padding:.5em;margin:.4em 0}
-#segs{white-space:pre-wrap;font-size:.9em} a.ts{cursor:pointer;color:#06c;text-decoration:none}</style>
+#segs{white-space:pre-wrap;font-size:.9em} .ts{cursor:pointer;color:#06c;background:none;border:0;padding:0}</style>
 <h1>Recording Command Center <small>v__VER__</small></h1>
 <header><input id=q placeholder="search transcripts..." onkeydown="if(event.key==='Enter')search()"> <button onclick=search()>Search</button>
 <input type=file id=f> <button onclick=upload()>Upload</button> <span id=msg role=status></span></header>
@@ -139,8 +139,8 @@ const j = async (path, options) => (await get(path, options)).json();
 const told = (work) => async (...a) => { try { return await work(...a); } catch (e) { say(e.message); } };
 const STATE = {queued: 'waiting to be transcribed', running: 'being transcribed now'};
 const state = (r) => STATE[r.queue_status] || (r.queue_status === 'failed' ? 'transcription failed: ' + (r.queue_error || 'no reason given') : r.status);
-let timer, open_, drawn = '';
-const load = told(async () => { clearTimeout(timer); const rs = await j('/api/recordings');
+let timer, open_, drawn = '', busy = false, lost = false;
+const list = async () => { clearTimeout(timer); const rs = await j('/api/recordings');
  const html = rs.map(r =>
  `<div class=rec><b>${esc(r.filename)}</b> — ${esc(state(r))}${r.duration?' · '+r.duration.toFixed(0)+'s':''}
   <button onclick=play(${r.id})>open</button>
@@ -150,7 +150,9 @@ const load = told(async () => { clearTimeout(timer); const rs = await j('/api/re
   <button onclick="save(${r.id},'txt')">TXT</button>
   <button onclick="save(${r.id},'docx')">DOCX</button></div>`).join('');
  if (html !== drawn) $('list').innerHTML = drawn = html;
- if (rs.some(r => STATE[r.queue_status])) timer = setTimeout(load, 5000); });     // until the transcription is done or has failed
+ busy = rs.some(r => STATE[r.queue_status]); if (lost) { lost = false; say(''); }
+ if (busy) timer = setTimeout(load, 5000); };     // until the transcription is done or has failed
+const load = async () => { try { await list(); } catch (e) { say(e.message); lost = true; if (busy) timer = setTimeout(load, 5000); } };
 const save = told(async (id, fmt) => { const r = await get('/api/recordings/'+id+'/export?fmt='+fmt), a = document.createElement('a');
  a.download = (/filename="([^"]+)"/.exec(r.headers.get('Content-Disposition')) || [])[1] || 'recording.' + fmt;
  a.href = URL.createObjectURL(await r.blob()); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); });
@@ -160,10 +162,10 @@ const play = told(async (id, at) => { const d = await j('/api/recordings/'+id);
   $('sound').onerror = () => say('The sound of ' + d.filename + ' could not be opened. The file may have been moved or removed.');
   $('sound').src = '/api/recordings/'+id+'/audio'; }
  if (at !== undefined) $('sound').currentTime = at;
- $('lines').innerHTML = d.segments.map(s => `<a class=ts data-t=${s.start} title="double-click to label speaker">[${s.start.toFixed(1)}]</a> ${(s.speaker?esc(s.speaker)+': ':'')}${esc(s.text)}`).join('\\n') || 'No transcript yet.';
- document.querySelectorAll('#lines a.ts').forEach((a, i) => { a.onclick = () => {
+ $('lines').innerHTML = d.segments.map(s => `<button class="ts at" data-t=${s.start} title="play from here">[${s.start.toFixed(1)}]</button> <button class="ts who" title="name the speaker of this line">speaker</button> ${(s.speaker?esc(s.speaker)+': ':'')}${esc(s.text)}`).join('\\n') || 'No transcript yet.';
+ document.querySelectorAll('#lines .at').forEach((a, i) => { a.onclick = () => {
    const au = $('sound'); au.currentTime = +a.dataset.t; au.play().catch(() => {}); };
-   a.ondblclick = told(async () => { const name = prompt('Speaker for this line:', d.segments[i].speaker || '');
+   a.ondblclick = document.querySelectorAll('#lines .who')[i].onclick = told(async () => { const name = prompt('Speaker for this line:', d.segments[i].speaker || '');
      if (name === null) return;
      await j('/api/recordings/'+id+'/speaker', {method:'POST',
        headers:{'Content-Type':'application/json'}, body: JSON.stringify({index: i, speaker: name})});
@@ -173,11 +175,12 @@ const tr = told(async (id) => { say('queueing local transcription...');
  say('transcription ' + d.state); await load(); });
 const search = told(async () => { const q = $('q').value.trim(); if (!q) return load();
  const rs = await j('/api/search?q='+encodeURIComponent(q)); open_ = 0;
- $('segs').innerHTML = rs.map(s => `<div><b>${esc(s.filename)}</b> <a class=ts data-id=${s.recording_id} data-t=${s.start}>[${s.start.toFixed(1)}]</a> ${esc(s.text)}</div>`).join('')
+ $('segs').innerHTML = rs.map(s => `<div><b>${esc(s.filename)}</b> <button class=ts data-id=${s.recording_id} data-t=${s.start}>[${s.start.toFixed(1)}]</button> ${esc(s.text)}</div>`).join('')
   || 'Nothing found for “' + esc(q) + '”.';
  if (rs.length >= 50) $('segs').insertAdjacentHTML('beforeend', '<div>Only the first 50 are shown. Add a word to narrow it.</div>');
- document.querySelectorAll('#segs a.ts').forEach(a => a.onclick = () => play(+a.dataset.id, +a.dataset.t)); });
+ document.querySelectorAll('#segs .ts').forEach(a => a.onclick = () => play(+a.dataset.id, +a.dataset.t)); });
 async function upload(){ const f = $('f').files[0]; if (!f) return say('Choose a recording first.');
+ if (f.size > __MAX__) return say('NOT uploaded: the file is over 2 GB, the most this program takes.');
  say('uploading...');
  try { const d = await j('/api/upload?name='+encodeURIComponent(f.name), {method:'POST', body:f});
   say(d.duplicate ? 'uploaded (a copy of one already here)' : 'uploaded'); $('f').value = '';
@@ -247,6 +250,7 @@ class RCCServer(ThreadingHTTPServer):
     """HTTP server that owns and stops its transcription worker (Vibe Computer Code)."""
 
     daemon_threads = True
+    allow_reuse_address = os.name != "nt"  # on Windows, reuse lets a second portal share a port already in use
 
     def __init__(self, address, handler, transcription_queue, database_lock):
         self.transcription_queue = transcription_queue
@@ -420,7 +424,7 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
             if not self._authorized(q):
                 return self._json({"error": "unauthorized"}, 401)
             if u.path == "/":
-                return self._text(PAGE.replace("__VER__", __version__))
+                return self._text(PAGE.replace("__VER__", __version__).replace("__MAX__", str(MAX_UPLOAD_BYTES)))
             if u.path == "/api/recordings":
                 return self._json(store.list_recordings())
             if u.path == "/api/search":

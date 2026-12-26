@@ -29,6 +29,7 @@ STATUS = "_START HERE - Plaud recordings.txt"
 PAGE = 100
 OPENING = 30  # words shown in the list, enough to tell the topic
 LOCK_WAITS = (0.5, 1, 2)  # seconds between tries when another program holds a file
+LIST_LIMIT, DOWNLOAD_LIMIT = 180, 1800  # seconds Plaud's tool may take
 SETTLE = 5  # seconds between the two looks scan_inbox needs
 
 
@@ -38,16 +39,24 @@ def run_plaud(*args: str) -> str:
     if not exe:
         raise RuntimeError("Plaud's own tool is not installed on this PC")
     env = {**os.environ, "PLAUD_TELEMETRY_DISABLED": "1", "NO_COLOR": "1"}
-    done = subprocess.run([exe, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                          timeout=1800 if "--output" in args else 180, env=env, stdin=subprocess.DEVNULL,
-                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    if done.returncode == 2:
+    no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    tool = subprocess.Popen([exe, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                            errors="replace", env=env, stdin=subprocess.DEVNULL, creationflags=no_window)
+    try:
+        printed, said = tool.communicate(timeout=DOWNLOAD_LIMIT if "--output" in args else LIST_LIMIT)
+    except subprocess.TimeoutExpired:
+        if os.name == "nt":  # plaud.cmd starts another program, and that one has to stop too
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(tool.pid)], capture_output=True, creationflags=no_window)
+        tool.kill()
+        tool.communicate()
+        raise RuntimeError("Plaud's tool took too long and was stopped") from None
+    if tool.returncode == 2:
         raise RuntimeError(SIGN_IN)
-    if done.returncode:
+    if tool.returncode:
         # Only its short code: this line ends up in the shared folder.
-        why = re.search(r"\[([A-Z_]+)\]", done.stderr)
-        raise RuntimeError(f"Plaud's tool stopped: {why[1] if why else f'code {done.returncode}'}")
-    return done.stdout
+        why = re.search(r"\[([A-Z_]+)\]", said)
+        raise RuntimeError(f"Plaud's tool stopped: {why[1] if why else f'code {tool.returncode}'}")
+    return printed
 
 
 def list_recordings(since: dt.datetime, run=run_plaud) -> list[dict]:
@@ -129,17 +138,23 @@ def file_transcripts(store, inbox: Path, out: Path) -> tuple[list[str], list[str
         path = Path(rec["path"])
         if path.parent != inbox:
             continue
-        if rec["status"] in ("error", "changed"):
+        if rec["status"] in ("error", "changed", "failed"):
             problems.append(f"{path.stem}: could not be transcribed; the sound file is safe on the PC")
+        source = rec
         if rec["status"] == "duplicate":
-            listed.append(f"{path.stem}\r\n    (the same sound as another recording here, so it has no transcript of its own)")
-        if rec["status"] != "transcribed":
+            source = store.get(rec["duplicate_of"])
+            if Path(source["path"]).parent == inbox:
+                listed.append(f"{path.stem}\r\n    (the same sound as another recording here, so it has no transcript of its own)")
+                continue
+            if source["status"] != "transcribed":
+                listed.append(f"{path.stem}\r\n    (the same sound was uploaded to Recording Command Center and is not transcribed there yet)")
+        if source["status"] != "transcribed":
             continue
         target = out / f"{path.stem}.txt"
         filed = path.with_suffix(".filed")
         if filed.exists() and not target.exists():
             continue
-        segments = store.segments(rec["id"])
+        segments = store.segments(source["id"])
         words = " ".join(s["text"] for s in segments).split()
         try:
             if not target.exists():
@@ -177,8 +192,9 @@ def resume_interrupted(store, inbox: Path) -> None:
 
 
 def one_pass(store, inbox: Path, out: Path, since: dt.datetime, transcriber, *, threads: int = 2,
-             run=run_plaud) -> list[str]:
-    """Fetch, transcribe and file whatever is new. One bad recording never stops the others."""
+             run=run_plaud, pending: dict | None = None) -> list[str]:
+    """Fetch, transcribe and file whatever is new. One bad recording never stops the others.
+    `pending`, kept from pass to pass, remembers which files were read already, so they are not read again each time."""
     problems = []
     try:
         recordings = list_recordings(since, run)
@@ -204,7 +220,7 @@ def one_pass(store, inbox: Path, out: Path, since: dt.datetime, transcriber, *, 
         report(path)  # a short thought must not wait behind an hour-long talk
         return transcriber(path, threads)
 
-    errors, pending = [], {}
+    errors, pending = [], {} if pending is None else pending
     scan_inbox(store, inbox, pending=pending, errors=errors)
     if pending:
         time.sleep(SETTLE)
@@ -227,8 +243,9 @@ def follow(store, inbox: Path, out: Path, since: dt.datetime, *, once: bool = Fa
         raise RuntimeError("the Plaud program is already running") from None
     try:
         resume_interrupted(store, inbox)
+        pending = {}
         while True:
-            problems = one_pass(store, inbox, out, since, transcribe_file, threads=threads)
+            problems = one_pass(store, inbox, out, since, transcribe_file, threads=threads, pending=pending)
             for problem in problems:
                 print(problem, file=sys.stderr)
             if once:

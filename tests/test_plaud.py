@@ -189,10 +189,16 @@ def test_status_is_rewritten_only_when_something_changed(tmp_path):
 @pytest.mark.parametrize("code, said", [(2, "sign-in"), (1, "stopped: RATE_LIMITED$")])
 def test_what_went_wrong_is_said_without_private_details(monkeypatch, code, said):
     class Done:
-        returncode, stdout, stderr = code, "", "x [RATE_LIMITED] https://example.test/?sig=SECRET"
+        returncode = code
+
+        def __init__(self, *_, **kw):
+            pass
+
+        def communicate(self, timeout=None):
+            return "", "x [RATE_LIMITED] https://example.test/?sig=SECRET"
 
     monkeypatch.setattr(plaud.shutil, "which", lambda name: "plaud.cmd")
-    monkeypatch.setattr(plaud.subprocess, "run", lambda cmd, **kw: Done)
+    monkeypatch.setattr(plaud.subprocess, "Popen", Done)
     with pytest.raises(RuntimeError, match=said):
         plaud.run_plaud("recordings", "list")
 

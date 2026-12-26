@@ -352,10 +352,12 @@ class Store:
 
     @_synchronized
     def find_by_sha(self, sha256: str) -> dict:
-        row = self.db.execute(
-            "SELECT * FROM recordings WHERE sha256=? AND status!='duplicate'"
-            " ORDER BY id LIMIT 1", (sha256,)).fetchone()
-        return dict(row) if row else None
+        """The first recording with these bytes that is transcribed, or still can be: one whose file is gone can't."""
+        for row in self.db.execute("SELECT * FROM recordings WHERE sha256=? AND status NOT IN ('duplicate', 'changed')"
+                                   " ORDER BY id", (sha256,)).fetchall():
+            if Path(row["path"]).exists() or self.segments(row["id"]):
+                return dict(row)
+        return None
 
     @_synchronized
     def get(self, rid: int) -> dict:

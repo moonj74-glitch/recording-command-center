@@ -86,9 +86,12 @@ def off(home: Path) -> str:
 def on(home: Path, shortcut: Path) -> str:
     if held(home / "Sound"):
         return "Plaud was already ON."
-    if not held(home / "keeper"):
+    waits = 30
+    if held(home / "keeper"):
+        waits += AGAIN  # it may be in the pause before it starts Plaud again
+    else:
         os.startfile(shortcut)
-    for _ in range(60):
+    for _ in range(int(waits * 2)):
         if held(home / "Sound"):
             return "Plaud is ON."
         time.sleep(.5)
