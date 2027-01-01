@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 from .storage import Store, sha256_file
+from .database_lock import recording_lock
 from .transcribe import AudioChanged, checked_segments
 from .audio_validation import audio_length
 from .server import AUDIO_EXTS
@@ -75,8 +76,12 @@ def _transcribe_new(store: Store, existing: dict, p: Path, transcriber, transcri
     if not transcribe or existing["status"] != "new":
         return
     # This state prevents blind retries after a crash or error.
-    if not store.claim_transcription(existing["id"]):
-        return
+    with recording_lock(store, existing["id"]) as owned:
+        if owned and store.claim_transcription(existing["id"]):
+            _finish(store, existing, p, transcriber, threads, errors, before_transcribe)
+
+
+def _finish(store, existing, p, transcriber, threads, errors, before_transcribe):
     try:
         if before_transcribe:
             before_transcribe(p)
@@ -93,14 +98,20 @@ def _transcribe_new(store: Store, existing: dict, p: Path, transcriber, transcri
         _record_error(errors, p, "transcribe", exc)
 
 
-def _name_interrupted(store: Store) -> None:
+def _name_interrupted(store: Store, inbox: Path, *, resume=False) -> None:
     """A watcher that died mid-transcription left "transcribing" behind for ever.
 
     Show it as an error, which the portal's transcribe button can retry. It is
     still never retried by itself. Claude, 2026-12-23."""
     for rec in store.list_recordings():
-        if rec["status"] == "transcribing":
-            store.set_status(rec["id"], "error")
+        if rec["status"] != "transcribing" or Path(rec["path"]).parent != inbox:
+            continue
+        with recording_lock(store, rec["id"]) as owned:
+            if not owned or store.get(rec["id"])["status"] != "transcribing":
+                continue
+            store.set_status(rec["id"], "new" if resume else "error")
+            if resume:
+                continue
             print(json.dumps({"path": rec["path"], "stage": "transcribe",
                               "error": "interrupted before it finished; press transcribe to try again"}),
                   file=sys.stderr)
@@ -145,6 +156,10 @@ def scan_inbox(store: Store, inbox: Path, transcriber=None, transcribe: bool = F
                 # Already read in full with this size and date: reading a folder of
                 # long recordings every 30 seconds kept the disk busy for good.
                 existing = store.get_recording_by_path(str(p))
+                if existing is not None and existing["status"] == "duplicate":
+                    source = store.get(existing["duplicate_of"])
+                    if source["status"] == "changed" or not Path(source["path"]).exists():
+                        existing = None  # verify the surviving copy before promoting it
                 if existing is not None:
                     _transcribe_new(store, existing, p, transcriber, transcribe, threads, errors, before_transcribe)
                     continue
@@ -168,7 +183,7 @@ def scan_inbox(store: Store, inbox: Path, transcriber=None, transcribe: bool = F
             else:
                 _observe_existing(store, existing, p, digest,
                                   signature["size"], signature["mtime_ns"])
-                existing = store.get(existing["id"])
+                existing = store.prepare_import(store.get(existing["id"]), digest)
 
             previous["checked_at"] = time.monotonic()
             _transcribe_new(store, existing, p, transcriber, transcribe, threads, errors, before_transcribe)
@@ -193,7 +208,7 @@ def watch_inbox(store: Store, inbox: Path, *, transcribe: bool = False, once: bo
         if not model_ready():
             raise RuntimeError("local Whisper model not installed; run without --run or install the model")
     if transcribe:
-        _name_interrupted(store)
+        _name_interrupted(store, Path(inbox))
     total = 0
     pending = {}
     while True:

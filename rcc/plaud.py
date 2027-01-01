@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -21,7 +22,7 @@ from .audio_validation import validate_audio_file
 from .database_lock import DatabaseLock
 from .export import render
 from .server import AUDIO_EXTS
-from .watcher import scan_inbox
+from .watcher import scan_inbox, _name_interrupted
 
 SIGN_IN = "Plaud needs a sign-in on this PC: run  plaud login"
 UNKNOWN = "Plaud's list came back in a form this program does not know; nothing was skipped"
@@ -116,24 +117,22 @@ def fetch(rec: dict, inbox: Path, run=run_plaud) -> Path | None:
     return final
 
 
-def _save(target: Path, data: bytes) -> None:
+def _save(target: Path, data: bytes, *, replace=False) -> None:
     """All of it or none. Dropbox or a reader can hold a file for a moment, so look again a few times."""
-    part = target.with_name(target.name + ".part")
-    try:
-        part.write_bytes(data)
+    with tempfile.TemporaryDirectory(dir=target.parent) as staging:
+        part = Path(staging) / target.name
         for wait in (*LOCK_WAITS, None):
             try:
-                os.replace(part, target)
+                part.write_bytes(data)
+                if replace:
+                    os.replace(part, target)
+                else:
+                    os.link(part, target)  # atomic publication; never replace a human edit
                 return
             except PermissionError:
                 if wait is None:
                     raise
                 time.sleep(wait)
-    finally:
-        try:
-            part.unlink(missing_ok=True)
-        except OSError:
-            pass  # held as well; the next save writes over it
 
 
 def file_transcripts(store, inbox: Path, out: Path) -> tuple[list[str], list[str]]:
@@ -152,6 +151,8 @@ def file_transcripts(store, inbox: Path, out: Path) -> tuple[list[str], list[str
         if rec["status"] == "duplicate":
             source = store.get(rec["duplicate_of"])
             if Path(source["path"]).parent == inbox:
+                if source["status"] != "transcribed" and not Path(source["path"]).is_file():
+                    problems.append(f"{path.stem}: original missing; no transcript available")
                 listed.append(f"{path.stem}\r\n    (the same sound as another recording here, so it has no transcript of its own)")
                 continue
             if source["status"] in ("error", "changed", "failed"):
@@ -196,14 +197,12 @@ def write_status(out: Path, listed: list[str], problems: list[str], now: dt.date
     data = ("\r\n".join(lines) + "\r\n").encode("utf-8")
     target = out / STATUS
     if not target.exists() or target.read_bytes() != data:
-        _save(target, data)
+        _save(target, data, replace=True)
 
 
 def resume_interrupted(store, inbox: Path) -> None:
     """The PC went off mid-transcription: do that one again, since nobody is there to press a button."""
-    for rec in store.list_recordings():
-        if rec["status"] == "transcribing" and Path(rec["path"]).parent == inbox:
-            store.set_status(rec["id"], "new")
+    _name_interrupted(store, inbox, resume=True)
 
 
 def one_pass(store, inbox: Path, out: Path, since: dt.datetime, transcriber, *, threads: int = 2,

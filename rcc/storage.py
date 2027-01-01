@@ -89,6 +89,7 @@ MIGRATIONS = {
         "ALTER TABLE recordings ADD COLUMN queue_status TEXT NOT NULL DEFAULT 'idle'",
         "ALTER TABLE recordings ADD COLUMN queue_error TEXT",
         "ALTER TABLE recordings ADD COLUMN duplicate_of INTEGER",
+        "ALTER TABLE recordings ADD COLUMN revision INTEGER NOT NULL DEFAULT 0",
     ],
 }
 
@@ -389,6 +390,25 @@ class Store:
         return claim.rowcount == 1
 
     @_synchronized
+    def prepare_import(self, rec, digest):
+        """Only adopt a stable baseline for a never-transcribed legacy row."""
+        rid = rec["id"]
+        if not rec["sha256"] and rec["status"] == "new":
+            with self.db:
+                self.db.execute("UPDATE recordings SET sha256=? WHERE id=? AND sha256 IS NULL "
+                                "AND status='new' AND NOT EXISTS "
+                                "(SELECT 1 FROM segments WHERE recording_id=?)", (digest, rid, rid))
+        elif rec["status"] == "duplicate" and rec["sha256"] == digest:
+            # Recheck under the writer lock so only one surviving copy becomes primary.
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                owner = self.find_by_sha(digest)
+                self.db.execute("UPDATE recordings SET status=?, duplicate_of=? "
+                                "WHERE id=? AND status='duplicate'",
+                                ("duplicate" if owner else "new", owner["id"] if owner else None, rid))
+        return self.get(rid)
+
+    @_synchronized
     def set_queue_status(self, rid: int, state: str, error: str = None):
         """Set web-queue state and its user-visible error (Vibe Computer Code)."""
         if state not in QUEUE_STATES:
@@ -397,12 +417,16 @@ class Store:
             error = None
         elif not error:
             error = "transcription failed"
-        self.db.execute(
-            "UPDATE recordings SET "
-            "status=CASE WHEN status IN ('duplicate','changed') THEN status ELSE ? END, "
-            "queue_status=?, queue_error=? WHERE id=?",
-            (state, state, error, rid))
-        self.db.commit()
+        with self.db:
+            if state == "queued":
+                self.db.execute("BEGIN IMMEDIATE")
+                if self.get(rid)["status"] in ("transcribing", "duplicate", "changed"):
+                    raise RuntimeError("recording unavailable or already being transcribed")
+            self.db.execute(
+                "UPDATE recordings SET "
+                "status=CASE WHEN status IN ('duplicate','changed') THEN status ELSE ? END, "
+                "queue_status=?, queue_error=? WHERE id=?",
+                (state, state, error, rid))
 
     @_synchronized
     def set_duration(self, rid: int, duration: float):
@@ -417,6 +441,7 @@ class Store:
             if expected_status and self.get(rid)["status"] != expected_status:
                 raise ValueError("recording changed during transcription; transcript left unchanged")
             self._replace_segments(rid, segments)
+            self.db.execute("UPDATE recordings SET revision=revision+1 WHERE id=?", (rid,))
             if expected_status == "running":
                 self.db.execute("UPDATE recordings SET status='transcribed', queue_status='transcribed', "
                                 "queue_error=NULL WHERE id=?", (rid,))
@@ -427,14 +452,22 @@ class Store:
         old_manual = self.db.execute(
             "SELECT start, speaker FROM segments WHERE recording_id=? AND speaker_manual=1"
             " ORDER BY start", (rid,)).fetchall()
+        # Reserve exact matches before a nearby earlier line can take them.
         available = list(old_manual)
+        ordered = sorted(segments, key=lambda item: float(item["start"]))
+        labels = {}
+        for i, segment in enumerate(ordered):
+            exact = next((r for r in available if r["start"] == float(segment["start"])), None)
+            if exact is not None:
+                labels[i] = exact["speaker"]
+                available.remove(exact)
         rows = []
-        for segment in sorted(segments, key=lambda item: float(item["start"])):
+        for i, segment in enumerate(ordered):
             start = float(segment["start"])
-            speaker = segment.get("speaker")
-            manual = False
+            speaker = labels.get(i, segment.get("speaker"))
+            manual = i in labels
             near = min(available, key=lambda row: abs(row["start"] - start), default=None)
-            if near is not None and abs(near["start"] - start) <= 0.5:
+            if not manual and near is not None and abs(near["start"] - start) <= 0.5:
                 speaker = near["speaker"]
                 manual = True
                 available.remove(near)
@@ -451,25 +484,33 @@ class Store:
             rows)
 
     @_synchronized
+    def has_words(self, rid):
+        return self.db.execute("SELECT 1 FROM segments WHERE recording_id=? LIMIT 1", (rid,)).fetchone() is not None
+
+    @_synchronized
     def segments(self, rid: int) -> list[dict]:
         return [dict(r) for r in self.db.execute(
             "SELECT start, end, text, speaker, speaker_manual FROM segments "
-            "WHERE recording_id=? ORDER BY start", (rid,))]
+            "WHERE recording_id=? ORDER BY start, id", (rid,))]
 
     @_synchronized
-    def set_speaker(self, rid: int, index: int, speaker: str):
+    def set_speaker(self, rid: int, index: int, speaker: str, *, revision=None):
         """Label segment `index` (0-based, in time order) of recording rid."""
         speaker = speaker or None
         if speaker and len(speaker) > 200:
             raise ValueError("speaker name is too long (200 letters at most)")
-        rows = self.db.execute(
-            "SELECT id FROM segments WHERE recording_id=? ORDER BY start", (rid,)).fetchall()
-        if not 0 <= index < len(rows):
-            raise ValueError(f"segment index {index} out of range (0..{len(rows) - 1})")
-        self.db.execute(
-            "UPDATE segments SET speaker=?, speaker_manual=1 WHERE id=?",
-            (speaker, rows[index]["id"]))
-        self.db.commit()
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if revision is not None and self.get(rid)["revision"] != revision:
+                raise ValueError("Transcript changed; reopen it before naming the speaker.")
+            rows = self.db.execute(
+                "SELECT id FROM segments WHERE recording_id=? ORDER BY start, id", (rid,)).fetchall()
+            if not 0 <= index < len(rows):
+                raise ValueError(f"segment index {index} out of range (0..{len(rows) - 1})")
+            self.db.execute(
+                "UPDATE segments SET speaker=?, speaker_manual=1 WHERE id=?",
+                (speaker, rows[index]["id"]))
+            self.db.execute("UPDATE recordings SET revision=revision+1 WHERE id=?", (rid,))
 
     @_synchronized
     def speakers(self, rid: int) -> list[str]:

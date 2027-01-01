@@ -169,7 +169,7 @@ const play = told(async (id, at) => { const d = await j('/api/recordings/'+id);
    a.ondblclick = who[i].onclick = told(async () => { const name = prompt('Speaker for this line:', d.segments[i].speaker || '');
      if (name === null) return;
      await j('/api/recordings/'+id+'/speaker', {method:'POST',
-       headers:{'Content-Type':'application/json'}, body: JSON.stringify({index: i, speaker: name})});
+       headers:{'Content-Type':'application/json'}, body: JSON.stringify({index: i, speaker: name, revision: d.revision})});
      play(id); }); }); });
 const tr = told(async (id) => { say('queueing local transcription...');
  const d = await j('/api/recordings/'+id+'/transcribe?run=1', {method:'POST'});
@@ -384,13 +384,19 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
             self.end_headers()
             self.wfile.write(data)
 
-        def _audio(self, path: Path, ctype: str):
+        def _audio(self, path: Path, ctype: str, expected):
             """Stream a full file or one bounded range (Vibe Computer Code)."""
             try:
                 fh = path.open("rb")
             except OSError:  # it was there a moment ago: moved, removed or held by another program
                 return self._json({"error": "not found"}, 404)
             with fh:
+                if expected:
+                    digest = hashlib.sha256()
+                    for block in iter(lambda: fh.read(64 * 1024), b""):
+                        digest.update(block)
+                    if digest.hexdigest() != expected:
+                        return self._json({"error": "audio no longer matches this recording"}, 409)
                 size = os.fstat(fh.fileno()).st_size
                 try:
                     byte_range = parse_byte_range(self.headers.get("Range"), size)
@@ -475,7 +481,11 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
                     return self._json({"error": "audio changed; it no longer matches this recording"}, 409)
                 path = Path(rec["path"])
                 ctype = AUDIO_EXTS.get(path.suffix.lower(), "application/octet-stream")
-                return self._audio(path, ctype)
+                # A raw recording with no transcript still supports cheap range reads.
+                paired = rec["status"] == "transcribed" or store.has_words(rec["id"])
+                if paired and not rec["sha256"]:
+                    return self._json({"error": "cannot verify this audio against the saved words"}, 409)
+                return self._audio(path, ctype, rec["sha256"] if paired else None)
             return self._json({"error": "unknown route"}, 404)
 
         def do_POST(self):
@@ -554,7 +564,12 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
                     if isinstance(index, bool) or not isinstance(index, (int, str)):
                         raise ValueError("index must be a whole number")
                     with db_lock:
-                        store.set_speaker(rec["id"], int(index), str(payload.get("speaker") or "") or None)
+                        # Index-only clients are safe only on the first transcript.
+                        revision = payload.get("revision", 1)
+                        if type(revision) is not int:
+                            raise ValueError("invalid transcript revision")
+                        store.set_speaker(rec["id"], int(index), str(payload.get("speaker") or "") or None,
+                                          revision=revision)
                         speakers = store.speakers(rec["id"])
                 except (ValueError, KeyError, json.JSONDecodeError) as e:
                     return self._json({"error": str(e)}, 400)

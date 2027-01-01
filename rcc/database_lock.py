@@ -10,6 +10,7 @@ mixing Global and session-local Local locks. Author: Vibe Computer Code.
 from __future__ import annotations
 
 import hashlib
+from contextlib import contextmanager
 import os
 from pathlib import Path
 
@@ -59,6 +60,21 @@ def _close_handle(handle) -> None:
     close.argtypes = [w.HANDLE]
     close.restype = w.BOOL
     close(handle)
+
+
+@contextmanager
+def recording_lock(store, rid):
+    """A live importer owns this row until completion or process exit."""
+    lock = DatabaseLock(str(store.path.resolve()) + f".job-{rid}")
+    try:
+        lock.acquire()
+    except RuntimeError:
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        lock.release()
 
 
 class DatabaseLock:

@@ -24,6 +24,7 @@ import transcriber as t  # installed shared package (local-tape-transcriber)
 
 from . import __version__
 from .storage import Store, sha256_file
+from .database_lock import recording_lock
 
 
 def _store(args):
@@ -142,14 +143,15 @@ def main(argv=None) -> int:
             if not model_ready():
                 t.fail(f"Local Whisper model is missing (expected at {t.MODEL}; set "
                        "LOCAL_TAPE_TRANSCRIBER_MODEL to point at a model directory).")
-            if not store.claim_transcription(rec["id"]):
-                raise RuntimeError("recording changed or already being transcribed")
-            try:
-                segs = checked_segments(store, rec)
-                store.replace_segments(rec["id"], segs, expected_status="transcribing")
-            except (Exception, KeyboardInterrupt):
-                store.set_status(rec["id"], "error")
-                raise
+            with recording_lock(store, rec["id"]) as owned:
+                if not owned or not store.claim_transcription(rec["id"]):
+                    raise RuntimeError("recording changed or already being transcribed")
+                try:
+                    segs = checked_segments(store, rec)
+                    store.replace_segments(rec["id"], segs, expected_status="transcribing")
+                except (Exception, KeyboardInterrupt):
+                    store.set_status(rec["id"], "error")
+                    raise
             print(f"Transcribed locally: {len(segs)} segments. api_calls=0")
         return 0
     if a.cmd == "serve":

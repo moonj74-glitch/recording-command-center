@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import queue
+import sqlite3
 import threading
 
 from .transcribe import checked_segments
@@ -19,6 +20,7 @@ class TranscriptionQueue:
         self._stopped = threading.Event()
         self._worker = None
         self._state_lock = threading.Lock()
+        self._unreported = {}
 
     @property
     def is_alive(self) -> bool:
@@ -48,6 +50,7 @@ class TranscriptionQueue:
             if self._stopped.is_set():
                 raise RuntimeError("transcription queue is stopped")
             with self.db_lock:
+                self._flush_failures()
                 rec = self.store.get(rid)
                 if rec is None:
                     raise KeyError(rid)
@@ -65,6 +68,9 @@ class TranscriptionQueue:
             try:
                 rid = self._jobs.get(timeout=0.1)
             except queue.Empty:
+                if self._unreported:
+                    with self.db_lock:
+                        self._flush_failures()
                 continue
             if rid is None:
                 self._jobs.task_done()
@@ -94,11 +100,18 @@ class TranscriptionQueue:
         except Exception as exc:
             detail = str(exc)
             error = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+            with self.db_lock:
+                self._unreported[rid] = error
+                self._flush_failures()
+
+    def _flush_failures(self):
+        # Retry only the status write, never the transcription itself.
+        for rid in list(self._unreported):
             try:
-                with self.db_lock:
-                    self.store.set_queue_status(rid, "failed", error)
-            except Exception:
-                pass
+                self.store.set_queue_status(rid, "failed", self._unreported[rid])
+            except sqlite3.OperationalError:
+                return
+            del self._unreported[rid]
 
     def stop(self, timeout: float = 5.0) -> bool:
         """Stop after the active call and fail jobs not started (Vibe Computer Code)."""
