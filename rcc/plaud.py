@@ -22,6 +22,7 @@ from .audio_validation import validate_audio_file
 from .database_lock import DatabaseLock
 from .export import render
 from .server import AUDIO_EXTS
+from .storage import sha256_file
 from .watcher import scan_inbox, _name_interrupted
 
 SIGN_IN = "Plaud needs a sign-in on this PC: run  plaud login"
@@ -66,6 +67,7 @@ def run_plaud(*args: str) -> str:
 def list_recordings(since: dt.datetime, run=run_plaud) -> list[dict]:
     """Every recording made at `since` or later, as id, name and time."""
     start, found, cursor = int(since.timestamp() * 1000), {}, []
+    seen = set()
     while True:
         try:
             page = json.loads(run("recordings", "list", "--json", "--limit", str(PAGE), "--start-date", str(start), *cursor))
@@ -80,6 +82,9 @@ def list_recordings(since: dt.datetime, run=run_plaud) -> list[dict]:
             raise RuntimeError(UNKNOWN) from None
         if not after:
             return list(found.values())
+        if not isinstance(after, str) or after in seen:
+            raise RuntimeError("Plaud returned an invalid or repeated page cursor; the list is incomplete")
+        seen.add(after)
         cursor = ["--cursor", after]
 
 
@@ -171,6 +176,10 @@ def file_transcripts(store, inbox: Path, out: Path) -> tuple[list[str], list[str
         try:
             data = render("txt", rec, segments)[0]
             if not target.exists():
+                # A sync can replace the take between the stable poll and publication.
+                if not source["sha256"] or sha256_file(path) != source["sha256"]:
+                    problems.append(f"{path.name}: sound changed or unverified; transcript not filed")
+                    continue
                 _save(target, data)
             elif target.read_bytes() != data:
                 problems.append(f"{target.name}: existing text differs; left unchanged")
