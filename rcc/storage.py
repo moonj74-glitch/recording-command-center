@@ -248,6 +248,9 @@ class Store:
                     if table == "segments" and col == "speaker_manual":
                         self.db.execute(
                             "UPDATE segments SET speaker_manual=1 WHERE speaker IS NOT NULL")
+                    elif col == "revision":  # words from before this column are a first transcript
+                        self.db.execute("UPDATE recordings SET revision=1 WHERE id IN "
+                                        "(SELECT recording_id FROM segments)")
         self._schema_ready = True
         # FTS capability is probed directly, never inferred from the rcc_meta
         # marker, so an FTS5-less build always fails closed to LIKE search.
@@ -450,30 +453,22 @@ class Store:
 
     def _replace_segments(self, rid, segments):
         old_manual = self.db.execute(
-            "SELECT start, speaker FROM segments WHERE recording_id=? AND speaker_manual=1"
+            "SELECT start, text, speaker FROM segments WHERE recording_id=? AND speaker_manual=1"
             " ORDER BY start", (rid,)).fetchall()
-        # Reserve exact matches before a nearby earlier line can take them.
-        available = list(old_manual)
         ordered = sorted(segments, key=lambda item: float(item["start"]))
-        labels = {}
-        for i, segment in enumerate(ordered):
-            exact = next((r for r in available if r["start"] == float(segment["start"])), None)
-            if exact is not None:
-                labels[i] = exact["speaker"]
-                available.remove(exact)
-        rows = []
-        for i, segment in enumerate(ordered):
-            start = float(segment["start"])
-            speaker = labels.get(i, segment.get("speaker"))
-            manual = i in labels
-            near = min(available, key=lambda row: abs(row["start"] - start), default=None)
-            if not manual and near is not None and abs(near["start"] - start) <= 0.5:
-                speaker = near["speaker"]
-                manual = True
-                available.remove(near)
-            rows.append((rid, start, float(segment["end"]), segment["text"],
-                         speaker, int(manual)))
-        if available:
+        # Best pairs first: the same moment, then the same words, then the nearest line.
+        pairs = sorted(
+            (float(new["start"]) != old["start"], new["text"] != old["text"], abs(float(new["start"]) - old["start"]), o, n)
+            for o, old in enumerate(old_manual) for n, new in enumerate(ordered)
+            if abs(float(new["start"]) - old["start"]) <= 0.5)
+        labels, kept = {}, set()
+        for *_, o, n in pairs:
+            if o not in kept and n not in labels:
+                labels[n] = old_manual[o]["speaker"]
+                kept.add(o)
+        rows = [(rid, float(segment["start"]), float(segment["end"]), segment["text"],
+                 labels.get(n, segment.get("speaker")), int(n in labels)) for n, segment in enumerate(ordered)]
+        if len(kept) < len(old_manual):
             raise ValueError(
                 "manual speaker labels cannot be preserved with the new segmentation; "
                 "the existing transcript was left unchanged")

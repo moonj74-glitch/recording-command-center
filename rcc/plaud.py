@@ -22,6 +22,7 @@ from .audio_validation import validate_audio_file
 from .database_lock import DatabaseLock
 from .export import render
 from .server import AUDIO_EXTS
+from .storage import sha256_file
 from .watcher import scan_inbox, _name_interrupted
 
 SIGN_IN = "Plaud needs a sign-in on this PC: run  plaud login"
@@ -65,7 +66,7 @@ def run_plaud(*args: str) -> str:
 
 def list_recordings(since: dt.datetime, run=run_plaud) -> list[dict]:
     """Every recording made at `since` or later, as id, name and time."""
-    start, found, cursor = int(since.timestamp() * 1000), {}, []
+    start, found, seen, cursor = int(since.timestamp() * 1000), {}, set(), []
     while True:
         try:
             page = json.loads(run("recordings", "list", "--json", "--limit", str(PAGE), "--start-date", str(start), *cursor))
@@ -80,6 +81,9 @@ def list_recordings(since: dt.datetime, run=run_plaud) -> list[dict]:
             raise RuntimeError(UNKNOWN) from None
         if not after:
             return list(found.values())
+        if after in seen:  # the same page for ever
+            raise RuntimeError(UNKNOWN)
+        seen.add(after)
         cursor = ["--cursor", after]
 
 
@@ -141,7 +145,12 @@ def file_transcripts(store, inbox: Path, out: Path) -> tuple[list[str], list[str
     A small ".filed" note beside the sound on this PC remembers that it was written. When the note is
     there and the transcript is not, a person took it out of the shared folder, so it stays out."""
     listed, problems = [], []
-    for rec in store.list_recordings():
+    recordings = store.list_recordings()
+    first = {}  # an older, empty note belongs to the first recording of that name
+    for rec in sorted(recordings, key=lambda r: r["id"]):
+        if rec["status"] == "transcribed":
+            first.setdefault(Path(rec["path"]).with_suffix(""), rec["id"])
+    for rec in recordings:
         path = Path(rec["path"])
         if path.parent != inbox:
             continue
@@ -164,18 +173,26 @@ def file_transcripts(store, inbox: Path, out: Path) -> tuple[list[str], list[str
             continue
         target = out / f"{path.stem}.txt"
         filed = path.with_suffix(".filed")
-        if filed.exists() and not target.exists():
+        owner = filed.read_text("utf-8") if filed.exists() else None
+        if owner is not None and (owner != rec["sha256"] if owner else first.get(path.with_suffix(""), rec["id"]) != rec["id"]):
+            problems.append(f"{path.name}: another recording has the same name, so this transcript was not saved; rename the sound")
+            continue
+        if owner is not None and not target.exists():
             continue
         segments = store.segments(source["id"])
         words = " ".join(s["text"] for s in segments).split()
         try:
             data = render("txt", rec, segments)[0]
             if not target.exists():
+                if path.exists() and sha256_file(path) != rec["sha256"]:
+                    problems.append(f"{path.name}: the sound changed after it was transcribed; its text was not saved")
+                    continue
                 _save(target, data)
-            elif not filed.exists() and target.read_bytes() != data:  # once filed, a difference is a person's correction
+            elif owner is None and target.read_bytes() != data:  # once filed, a difference is a person's correction
                 problems.append(f"{target.name}: existing text differs; left unchanged")
                 continue
-            filed.touch()
+            if not owner:
+                filed.write_text(rec["sha256"] or "", "utf-8")
         except OSError as exc:
             problems.append(f"{path.stem}: transcribed, but its text file could not be saved "
                             f"({exc.strerror or type(exc).__name__}); it will be tried again")
