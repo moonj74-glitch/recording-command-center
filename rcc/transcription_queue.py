@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import queue
 import threading
-from pathlib import Path
+
+from .transcribe import checked_segments
 
 
 class TranscriptionQueue:
@@ -87,10 +88,9 @@ class TranscriptionQueue:
                     return
                 self.store.set_queue_status(rid, "running")
                 rec = self.store.get(rid)
-            segments = self.transcriber(Path(rec["path"]), self.threads)
+            segments = checked_segments(self.store, rec, self.transcriber, self.threads)
             with self.db_lock:
-                self.store.replace_segments(rid, segments)
-                self.store.set_queue_status(rid, "transcribed")
+                self.store.replace_segments(rid, segments, expected_status="running")
         except Exception as exc:
             detail = str(exc)
             error = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__

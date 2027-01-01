@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 from .storage import Store, sha256_file
+from .transcribe import AudioChanged, checked_segments
 from .audio_validation import audio_length
 from .server import AUDIO_EXTS
 
@@ -70,15 +71,20 @@ def _observe_existing(store: Store, existing: dict, path: Path, digest: str,
 
 
 def _transcribe_new(store: Store, existing: dict, p: Path, transcriber, transcribe: bool,
-                    threads: int, errors) -> None:
-    if not transcribe or transcriber is None or existing["status"] != "new":
+                    threads: int, errors, before_transcribe) -> None:
+    if not transcribe or existing["status"] != "new":
         return
     # This state prevents blind retries after a crash or error.
-    store.set_status(existing["id"], "transcribing")
+    if not store.claim_transcription(existing["id"]):
+        return
     try:
-        segs = transcriber(p, threads)
-        store.replace_segments(existing["id"], segs)
-        store.set_status(existing["id"], "transcribed")
+        if before_transcribe:
+            before_transcribe(p)
+        segs = checked_segments(store, existing, transcriber, threads)
+        store.replace_segments(existing["id"], segs, expected_status="transcribing")
+    except AudioChanged:
+        # Already flagged as changed. The next stable poll records history.
+        return
     except Exception as exc:
         try:
             store.set_status(existing["id"], "error")
@@ -101,7 +107,7 @@ def _name_interrupted(store: Store) -> None:
 
 
 def scan_inbox(store: Store, inbox: Path, transcriber=None, transcribe: bool = False,
-               threads: int = 2, pending=None, errors=None) -> int:
+               threads: int = 2, pending=None, errors=None, before_transcribe=None) -> int:
     """One poll. Returns how many new recording rows were registered.
 
     `pending` carries size/mtime state between polls. `errors` optionally
@@ -140,7 +146,7 @@ def scan_inbox(store: Store, inbox: Path, transcriber=None, transcribe: bool = F
                 # long recordings every 30 seconds kept the disk busy for good.
                 existing = store.get_recording_by_path(str(p))
                 if existing is not None:
-                    _transcribe_new(store, existing, p, transcriber, transcribe, threads, errors)
+                    _transcribe_new(store, existing, p, transcriber, transcribe, threads, errors, before_transcribe)
                     continue
 
             digest = sha256_file(p)
@@ -165,7 +171,7 @@ def scan_inbox(store: Store, inbox: Path, transcriber=None, transcribe: bool = F
                 existing = store.get(existing["id"])
 
             previous["checked_at"] = time.monotonic()
-            _transcribe_new(store, existing, p, transcriber, transcribe, threads, errors)
+            _transcribe_new(store, existing, p, transcriber, transcribe, threads, errors, before_transcribe)
         except Exception as exc:
             _record_error(errors, p, "scan", exc)
 
@@ -183,10 +189,9 @@ def _emit_errors(errors):
 def watch_inbox(store: Store, inbox: Path, *, transcribe: bool = False, once: bool = False,
                 interval: float = 30.0, transcriber=None, threads: int = 2) -> int:
     if transcriber is None and transcribe:
-        from .transcribe import model_ready, transcribe_file
+        from .transcribe import model_ready
         if not model_ready():
             raise RuntimeError("local Whisper model not installed; run without --run or install the model")
-        transcriber = transcribe_file
     if transcribe:
         _name_interrupted(store)
     total = 0

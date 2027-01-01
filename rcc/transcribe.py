@@ -5,9 +5,43 @@ tests can run without the model.
 """
 from __future__ import annotations
 
+import shutil
+import tempfile
 from pathlib import Path
 
 import transcriber as t  # installed shared package: approved paths, audio, model
+
+from .storage import sha256_file
+
+
+class AudioChanged(ValueError):
+    """Do not publish results for a different recording."""
+
+
+def checked_segments(store, rec, transcriber=None, threads=2):
+    path = Path(rec["path"])
+    if not rec["sha256"]:
+        raise ValueError("recording has no verified audio hash")
+
+    def verify(source):
+        if sha256_file(source) != rec["sha256"]:
+            store.set_status(rec["id"], "changed")
+            raise AudioChanged("audio changed; original transcript left unchanged")
+
+    if transcriber is None:
+        # Probe and decode the same verified bytes even if sync swaps the
+        # original twice while the model runs. Never hold a DB lock here.
+        with tempfile.TemporaryDirectory(prefix="rcc-") as folder:
+            snapshot = Path(folder) / ("audio" + path.suffix)
+            shutil.copyfile(path, snapshot)
+            verify(snapshot)
+            segments = transcribe_file(snapshot, threads)
+    else:
+        # Injected callbacks use the inbox path (including its display name).
+        verify(path)
+        segments = transcriber(path, threads)
+    verify(path)
+    return segments
 
 
 def model_ready() -> bool:

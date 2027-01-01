@@ -35,7 +35,9 @@ def lock_file_path(db_path) -> Path:
 
 
 def _create_mutex(name: str):
-    """Create a named Windows mutex; return (handle, last_error). Vibe Computer Code."""
+    """Return (handle, last_error), or NotImplemented on non-Windows hosts."""
+    if os.name != "nt":
+        return NotImplemented
     import ctypes
     from ctypes import wintypes as w
 
@@ -70,13 +72,15 @@ class DatabaseLock:
     def acquire(self):
         if self._handle is not None or self._file is not None:
             return self
-        if os.name == "nt":
-            self._acquire_windows()
-        else:
+        name = "Global\\" + self._base
+        result = _create_mutex(name)
+        if result is NotImplemented:
             self._acquire_posix()
+        else:
+            self._accept_mutex(name, *result)
         return self
 
-    def _acquire_windows(self):
+    def _accept_mutex(self, name, handle, error):
         import ctypes
 
         # Every RCC portal uses one namespace. Falling back to Local\ could let
@@ -84,10 +88,10 @@ class DatabaseLock:
         # so access denied is a startup refusal, not a weaker-lock fallback.
         # Vibe Computer Code, 2026-12-18. Live cross-session contention remains
         # DO NOT KNOW on this single-session host.
-        name = "Global\\" + self._base
-        handle, error = _create_mutex(name)
         if not handle:
-            raise ctypes.WinError(error)
+            if hasattr(ctypes, "WinError"):
+                raise ctypes.WinError(error)
+            raise OSError(error, "cannot create global database mutex")
         if error == ERROR_ALREADY_EXISTS:
             _close_handle(handle)
             raise RuntimeError("this database is already open in another RCC server")

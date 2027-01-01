@@ -138,13 +138,18 @@ def main(argv=None) -> int:
             print(f"Duplicate of recording {rec['duplicate_of']}; transcription skipped.")
             return 0
         if a.run:
-            from .transcribe import model_ready, transcribe_file
+            from .transcribe import checked_segments, model_ready
             if not model_ready():
                 t.fail(f"Local Whisper model is missing (expected at {t.MODEL}; set "
                        "LOCAL_TAPE_TRANSCRIBER_MODEL to point at a model directory).")
-            segs = transcribe_file(audio)
-            store.replace_segments(rec["id"], segs)
-            store.set_status(rec["id"], "transcribed")
+            if not store.claim_transcription(rec["id"]):
+                raise RuntimeError("recording changed or already being transcribed")
+            try:
+                segs = checked_segments(store, rec)
+                store.replace_segments(rec["id"], segs, expected_status="transcribing")
+            except (Exception, KeyboardInterrupt):
+                store.set_status(rec["id"], "error")
+                raise
             print(f"Transcribed locally: {len(segs)} segments. api_calls=0")
         return 0
     if a.cmd == "serve":

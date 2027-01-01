@@ -97,6 +97,10 @@ def fetch(rec: dict, inbox: Path, run=run_plaud) -> Path | None:
     """Bring one recording's sound into the inbox. None when it is already there."""
     for p in inbox.iterdir():  # the ".filed" note has the same name, and is not the recording
         if p.stem.endswith(f"[{rec['id']}]") and p.suffix.lower() in AUDIO_EXTS and p.stat().st_size:
+            try:
+                validate_audio_file(p, p.suffix.lower(), p.stat().st_size)
+            except ValueError as exc:
+                raise RuntimeError(f"{p.name}: damaged local sound; keep it separate and fetch again") from exc
             return None
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", rec["name"]).strip(" .")[:80].strip(" .")
     if not name.startswith(rec["made"]):  # Plaud's own first name is already the date and time
@@ -164,8 +168,12 @@ def file_transcripts(store, inbox: Path, out: Path) -> tuple[list[str], list[str
         segments = store.segments(source["id"])
         words = " ".join(s["text"] for s in segments).split()
         try:
+            data = render("txt", rec, segments)[0]
             if not target.exists():
-                _save(target, render("txt", rec, segments)[0])
+                _save(target, data)
+            elif target.read_bytes() != data:
+                problems.append(f"{target.name}: existing text differs; left unchanged")
+                continue
             filed.touch()
         except OSError as exc:
             problems.append(f"{path.stem}: transcribed, but its text file could not be saved "
@@ -223,24 +231,22 @@ def one_pass(store, inbox: Path, out: Path, since: dt.datetime, transcriber, *, 
             failed.append(f"{STATUS} could not be saved ({exc.strerror or type(exc).__name__}); it will be tried again")
         return problems + failed
 
-    def file_first(path, threads):
-        report(path)  # a short thought must not wait behind an hour-long talk
-        return transcriber(path, threads)
-
     errors, pending = [], {} if pending is None else pending
     scan_inbox(store, inbox, pending=pending, errors=errors)
     if pending:
         time.sleep(SETTLE)
-        scan_inbox(store, inbox, transcriber=file_first, transcribe=True, threads=threads,
-                   pending=pending, errors=errors)
+        scan_inbox(store, inbox, transcriber=transcriber, transcribe=True, threads=threads,
+                   pending=pending, errors=errors, before_transcribe=report)
     for error in errors:
         print(error, file=sys.stderr)
+        if error["stage"] != "transcribe":  # failed transcriptions are already listed
+            problems.append(f"{Path(error['path']).name}: {error['stage']} failed; check the sound folder")
     return report()
 
 
 def follow(store, inbox: Path, out: Path, since: dt.datetime, *, once: bool = False, interval: float = 300.0,
            threads: int = 2) -> list[str]:
-    from .transcribe import model_ready, transcribe_file
+    from .transcribe import model_ready
     if not model_ready() or not importlib.util.find_spec("faster_whisper"):
         # Said before anything is fetched: a recording marked as failed is not tried again by itself.
         raise RuntimeError("local transcription is not installed in this Python")
@@ -252,7 +258,7 @@ def follow(store, inbox: Path, out: Path, since: dt.datetime, *, once: bool = Fa
         resume_interrupted(store, inbox)
         pending = {}
         while True:
-            problems = one_pass(store, inbox, out, since, transcribe_file, threads=threads, pending=pending)
+            problems = one_pass(store, inbox, out, since, None, threads=threads, pending=pending)
             for problem in problems:
                 print(problem, file=sys.stderr)
             if once:

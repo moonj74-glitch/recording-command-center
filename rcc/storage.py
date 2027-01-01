@@ -9,6 +9,7 @@ import re
 import sqlite3
 import threading
 import time
+import unicodedata
 from pathlib import Path
 
 SCHEMA = """
@@ -155,7 +156,7 @@ def _fts_query(q: str):
     stripped = q.strip()
     phrase = len(stripped) >= 2 and stripped[0] == stripped[-1] == '"'
     value = stripped[1:-1] if phrase else stripped
-    tokens = re.findall(r"\w+", value, flags=re.UNICODE)
+    tokens = re.findall(r"\w+", unicodedata.normalize("NFC", value), flags=re.UNICODE)
     if not tokens:
         return None
     if phrase:
@@ -355,8 +356,15 @@ class Store:
         """The first recording with these bytes that is transcribed, or still can be: one whose file is gone can't."""
         for row in self.db.execute("SELECT * FROM recordings WHERE sha256=? AND status NOT IN ('duplicate', 'changed')"
                                    " ORDER BY id", (sha256,)).fetchall():
-            if Path(row["path"]).exists() or self.segments(row["id"]):
-                return dict(row)
+            try:
+                if sha256_file(Path(row["path"])) == sha256:
+                    return dict(row)
+            except FileNotFoundError:
+                # An archived transcript remains usable even after removal.
+                if self.segments(row["id"]):
+                    return dict(row)
+            except OSError:
+                continue  # an unreadable original cannot stand in for this copy
         return None
 
     @_synchronized
@@ -371,8 +379,14 @@ class Store:
 
     @_synchronized
     def set_status(self, rid: int, status: str):
-        self.db.execute("UPDATE recordings SET status=? WHERE id=?", (status, rid))
+        self.db.execute("UPDATE recordings SET status=? WHERE id=? AND status!='changed'", (status, rid))
         self.db.commit()
+
+    @_synchronized
+    def claim_transcription(self, rid: int) -> bool:
+        claim = self.db.execute("UPDATE recordings SET status='transcribing' WHERE id=? AND status='new'", (rid,))
+        self.db.commit()
+        return claim.rowcount == 1
 
     @_synchronized
     def set_queue_status(self, rid: int, state: str, error: str = None):
@@ -396,8 +410,20 @@ class Store:
         self.db.commit()
 
     @_synchronized
-    def replace_segments(self, rid: int, segments: list[dict]):
+    def replace_segments(self, rid: int, segments: list[dict], *, expected_status=None):
         """Preserve every manual label or fail before deletion (Vibe Computer Code)."""
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if expected_status and self.get(rid)["status"] != expected_status:
+                raise ValueError("recording changed during transcription; transcript left unchanged")
+            self._replace_segments(rid, segments)
+            if expected_status == "running":
+                self.db.execute("UPDATE recordings SET status='transcribed', queue_status='transcribed', "
+                                "queue_error=NULL WHERE id=?", (rid,))
+            elif expected_status:
+                self.db.execute("UPDATE recordings SET status='transcribed' WHERE id=?", (rid,))
+
+    def _replace_segments(self, rid, segments):
         old_manual = self.db.execute(
             "SELECT start, speaker FROM segments WHERE recording_id=? AND speaker_manual=1"
             " ORDER BY start", (rid,)).fetchall()
@@ -418,16 +444,11 @@ class Store:
             raise ValueError(
                 "manual speaker labels cannot be preserved with the new segmentation; "
                 "the existing transcript was left unchanged")
-        try:
-            self.db.execute("DELETE FROM segments WHERE recording_id=?", (rid,))
-            self.db.executemany(
-                "INSERT INTO segments "
-                "(recording_id, start, end, text, speaker, speaker_manual) VALUES (?,?,?,?,?,?)",
-                rows)
-            self.db.commit()
-        except Exception:
-            self.db.rollback()
-            raise
+        self.db.execute("DELETE FROM segments WHERE recording_id=?", (rid,))
+        self.db.executemany(
+            "INSERT INTO segments "
+            "(recording_id, start, end, text, speaker, speaker_manual) VALUES (?,?,?,?,?,?)",
+            rows)
 
     @_synchronized
     def segments(self, rid: int) -> list[dict]:

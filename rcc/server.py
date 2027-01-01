@@ -284,7 +284,6 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
         token = None
     uploads = Path(uploads)
     uploads.mkdir(parents=True, exist_ok=True)
-    transcriber = transcriber or (lambda p, t: __import__("rcc.transcribe", fromlist=["transcribe_file"]).transcribe_file(p, t))
     db_lock = threading.Lock()  # serialize SQLite writes across request threads
     transcription_queue = TranscriptionQueue(store, transcriber, threads, db_lock)
 
@@ -472,6 +471,8 @@ def make_server(store: Store, uploads: Path, *, host="127.0.0.1", port=8765,
                 rec = store.get(int(m.group(1)))
                 if not rec or not Path(rec["path"]).exists():
                     return self._json({"error": "not found"}, 404)
+                if rec["status"] == "changed":
+                    return self._json({"error": "audio changed; it no longer matches this recording"}, 409)
                 path = Path(rec["path"])
                 ctype = AUDIO_EXTS.get(path.suffix.lower(), "application/octet-stream")
                 return self._audio(path, ctype)
