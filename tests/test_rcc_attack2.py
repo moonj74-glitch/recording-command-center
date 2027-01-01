@@ -101,14 +101,14 @@ class LibraryAttack(unittest.TestCase):
     def test_filing_race(self):
         self.finished()
         target = self.root / "take.txt"
-        publish = plaud.os.replace
+        publish = plaud.os.link  # the repair writes a new transcript with link, which never replaces a file
 
         def other_window(src, dst):
             if Path(dst) == target:
                 target.write_bytes(b"human correction")
             publish(src, dst)
 
-        with patch.object(plaud.os, "replace", other_window):
+        with patch.object(plaud.os, "link", other_window):
             plaud.file_transcripts(self.db, self.inbox, self.root)
         self.assertEqual(target.read_bytes(), b"human correction")
 
