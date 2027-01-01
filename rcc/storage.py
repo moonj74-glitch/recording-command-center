@@ -10,6 +10,7 @@ import sqlite3
 import threading
 import time
 import unicodedata
+from bisect import bisect_left, bisect_right
 from pathlib import Path
 
 SCHEMA = """
@@ -248,6 +249,12 @@ class Store:
                     if table == "segments" and col == "speaker_manual":
                         self.db.execute(
                             "UPDATE segments SET speaker_manual=1 WHERE speaker IS NOT NULL")
+        # Revision 1 is accepted from old tabs with no revision. A migrated
+        # transcript already existed before this server began tracking edits.
+        legacy = ("revision=0 AND EXISTS "
+                  "(SELECT 1 FROM segments WHERE recording_id=recordings.id)")
+        if self.db.execute(f"SELECT 1 FROM recordings WHERE {legacy} LIMIT 1").fetchone():
+            self.db.execute(f"UPDATE recordings SET revision=2 WHERE {legacy}")
         self._schema_ready = True
         # FTS capability is probed directly, never inferred from the rcc_meta
         # marker, so an FTS5-less build always fails closed to LIKE search.
@@ -452,31 +459,30 @@ class Store:
         old_manual = self.db.execute(
             "SELECT start, speaker FROM segments WHERE recording_id=? AND speaker_manual=1"
             " ORDER BY start", (rid,)).fetchall()
-        # Reserve exact matches before a nearby earlier line can take them.
-        available = list(old_manual)
+        # Match from each human label to its closest line, not the first
+        # line within half a second. Never guess on a tie or a collision.
         ordered = sorted(segments, key=lambda item: float(item["start"]))
+        starts = [float(s["start"]) for s in ordered]
         labels = {}
-        for i, segment in enumerate(ordered):
-            exact = next((r for r in available if r["start"] == float(segment["start"])), None)
-            if exact is not None:
-                labels[i] = exact["speaker"]
-                available.remove(exact)
+        for old in old_manual:
+            start = old["start"]
+            left = bisect_left(starts, start - 0.5)
+            right = bisect_right(starts, start + 0.5)
+            nearby = sorted((abs(starts[i] - start), i)
+                            for i in range(left, right))
+            if (not nearby or nearby[0][1] in labels
+                    or (len(nearby) > 1 and nearby[1][0] - nearby[0][0] < 1e-9)):
+                raise ValueError(
+                    "manual speaker labels cannot be preserved with the new segmentation; "
+                    "the existing transcript was left unchanged")
+            labels[nearby[0][1]] = old["speaker"]
         rows = []
         for i, segment in enumerate(ordered):
             start = float(segment["start"])
             speaker = labels.get(i, segment.get("speaker"))
             manual = i in labels
-            near = min(available, key=lambda row: abs(row["start"] - start), default=None)
-            if not manual and near is not None and abs(near["start"] - start) <= 0.5:
-                speaker = near["speaker"]
-                manual = True
-                available.remove(near)
             rows.append((rid, start, float(segment["end"]), segment["text"],
                          speaker, int(manual)))
-        if available:
-            raise ValueError(
-                "manual speaker labels cannot be preserved with the new segmentation; "
-                "the existing transcript was left unchanged")
         self.db.execute("DELETE FROM segments WHERE recording_id=?", (rid,))
         self.db.executemany(
             "INSERT INTO segments "
