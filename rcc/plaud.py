@@ -172,7 +172,7 @@ def file_transcripts(store, inbox: Path, out: Path) -> tuple[list[str], list[str
             data = render("txt", rec, segments)[0]
             if not target.exists():
                 _save(target, data)
-            elif target.read_bytes() != data:
+            elif not filed.exists() and target.read_bytes() != data:  # once filed, a difference is a person's correction
                 problems.append(f"{target.name}: existing text differs; left unchanged")
                 continue
             filed.touch()
