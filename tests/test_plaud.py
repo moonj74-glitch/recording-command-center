@@ -78,6 +78,24 @@ def test_new_recordings_become_text_files_once_and_old_ones_are_left_alone(place
     assert len(texts(out)) == 2
 
 
+def test_a_marker_without_its_sound_is_not_a_recording(place):
+    """The nine reviews, December 29, 2026: the sound was gone, its ".filed" note was still there, and it was never fetched again."""
+    store, inbox, out = place
+    run = Fake()
+    go(place, run)
+    before = {p.name: p.read_bytes() for p in inbox.iterdir()}
+    sound = next(p for p in inbox.iterdir() if p.suffix == ".wav" and A in p.name)
+    assert sound.with_suffix(".filed").exists()
+    for lost in (sound.unlink, lambda: sound.write_bytes(b"")):  # gone, or only its name is left
+        lost()
+        run.calls.clear()
+        heard = []
+        assert go(place, run, transcriber=lambda *a: heard.append(a) or words(*a)) == []
+        assert [c[2] for c in run.calls if c[1] == "get"] == [A]  # only the missing one
+        assert {p.name: p.read_bytes() for p in inbox.iterdir()} == before
+        assert heard == [] and len(texts(out)) == 2  # the text it already has is kept, not made again
+
+
 def test_a_recording_named_by_its_time_keeps_that_name_and_can_be_found_by_topic(place):
     store, inbox, out = place
     go(place, Fake([(A, "2026-12-24 19:47:34", "2026-12-24")]))

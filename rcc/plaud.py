@@ -95,8 +95,9 @@ def _kind(path: Path) -> str:
 
 def fetch(rec: dict, inbox: Path, run=run_plaud) -> Path | None:
     """Bring one recording's sound into the inbox. None when it is already there."""
-    if any(p.stem.endswith(f"[{rec['id']}]") for p in inbox.iterdir()):
-        return None
+    for p in inbox.iterdir():  # the ".filed" note has the same name, and is not the recording
+        if p.stem.endswith(f"[{rec['id']}]") and p.suffix.lower() in AUDIO_EXTS and p.stat().st_size:
+            return None
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", rec["name"]).strip(" .")[:80].strip(" .")
     if not name.startswith(rec["made"]):  # Plaud's own first name is already the date and time
         name = f"{rec['made']} - {name}" if name else rec["made"]
