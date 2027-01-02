@@ -90,7 +90,8 @@ def on(home: Path, shortcut: Path) -> str:
     if held(home / "keeper"):
         waits += AGAIN  # it may be in the pause before it starts Plaud again
     else:
-        os.startfile(shortcut)
+        # Windows itself starts it: a program started from here ends when the app that asked for it ends.
+        subprocess.Popen(["explorer.exe", str(shortcut)])
     for _ in range(int(waits * 2)):
         if held(home / "Sound"):
             return "Plaud is ON."

@@ -14,6 +14,9 @@ import transcriber as t  # installed shared package: approved paths, audio, mode
 from .storage import sha256_file
 
 
+PIECE = 1800  # seconds read at once; a whole day in one read runs out of time and memory
+
+
 class AudioChanged(ValueError):
     """Do not publish results for a different recording."""
 
@@ -55,8 +58,18 @@ def transcribe_file(audio: Path, threads: int = 2) -> list[dict]:
 
     model = WhisperModel(str(t.MODEL), device="cpu", compute_type="int8",
                          cpu_threads=threads, num_workers=1, local_files_only=True)
-    signal = t.read_audio(Path(audio), 0, t.probe(Path(audio)))
-    parts, _ = model.transcribe(signal, language="en", beam_size=5,
-                                vad_filter=False, condition_on_previous_text=False)
-    return [{"start": float(s.start), "end": float(s.end), "text": s.text.strip()}
-            for s in parts if s.text.strip()]
+    # shortcut: a long recording starts over if the PC stops halfway; save each piece when that happens in real use
+    length, at, found = t.probe(audio), 0.0, []
+    while at < length:
+        size = min(PIECE, length - at)
+        parts, _ = model.transcribe(t.read_audio(audio, at, size), language="en", beam_size=5,
+                                    vad_filter=False, condition_on_previous_text=False)
+        piece = [{"start": at + float(s.start), "end": at + float(s.end), "text": s.text.strip()}
+                 for s in parts if s.text.strip()]
+        following = at + size
+        # The last words of a piece may be cut in half, so the next piece hears them again from their start.
+        if following < length and piece and piece[-1]["start"] > at:
+            following = min(following, piece.pop()["start"])
+        found += piece
+        at = following
+    return found
