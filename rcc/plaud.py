@@ -173,7 +173,14 @@ def file_transcripts(store, inbox: Path, out: Path) -> tuple[list[str], list[str
             continue
         target = out / f"{path.stem}.txt"
         filed = path.with_suffix(".filed")
-        owner = filed.read_text("utf-8") if filed.exists() else None
+        try:
+            owner = filed.read_text("utf-8")
+        except FileNotFoundError:
+            owner = None
+        except (OSError, ValueError) as exc:  # held or damaged: whose text it is stays unknown, so nothing is written
+            problems.append(f"{filed.name}: this note could not be read ({type(exc).__name__}); its transcript was left alone "
+                            "and will be tried again")
+            continue
         if owner is not None and (owner != rec["sha256"] if owner else first.get(path.with_suffix(""), rec["id"]) != rec["id"]):
             problems.append(f"{path.name}: another recording has the same name, so this transcript was not saved; rename the sound")
             continue
