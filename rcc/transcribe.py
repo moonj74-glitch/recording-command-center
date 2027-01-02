@@ -14,7 +14,7 @@ import transcriber as t  # installed shared package: approved paths, audio, mode
 from .storage import sha256_file
 
 
-PIECE = 1800  # seconds read at once; a whole day in one read runs out of time and memory
+PIECE = 600  # seconds read at once: reading a whole day needs over 4 GB of memory
 
 
 class AudioChanged(ValueError):
@@ -68,7 +68,8 @@ def transcribe_file(audio: Path, threads: int = 2) -> list[dict]:
                  for s in parts if s.text.strip()]
         following = at + size
         # The last words of a piece may be cut in half, so the next piece hears them again from their start.
-        if following < length and piece and piece[-1]["start"] > at:
+        # The model writes lines of at most 30 seconds: one that began earlier is whole, with silence after it.
+        if following < length and piece and piece[-1]["start"] > max(at, following - 30):
             following = min(following, piece.pop()["start"])
         found += piece
         at = following

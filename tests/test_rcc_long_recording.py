@@ -6,7 +6,8 @@ from rcc import keeper, transcribe
 
 
 def test_a_long_recording_is_read_in_pieces(tmp_path, monkeypatch):
-    spoken = [(2, 5, "one"), (28, 33, "two"), (40, 44, "three"), (58, 61, "four"), (70, 73, "five")]
+    # The third piece has one early word and then silence: nothing there needs hearing twice.
+    spoken = [(2, 5, "one"), (98, 103, "two"), (140, 144, "three"), (198, 201, "four"), (310, 313, "five"), (420, 423, "six")]
     asked = []
 
     class Model:
@@ -26,12 +27,13 @@ def test_a_long_recording_is_read_in_pieces(tmp_path, monkeypatch):
     fake = ModuleType("faster_whisper")
     fake.WhisperModel = Model
     monkeypatch.setitem(sys.modules, "faster_whisper", fake)
-    monkeypatch.setattr(transcribe, "PIECE", 30, raising=False)
-    monkeypatch.setattr(transcribe.t, "probe", lambda audio: 75.0)
+    monkeypatch.setattr(transcribe, "PIECE", 100, raising=False)
+    monkeypatch.setattr(transcribe.t, "probe", lambda audio: 450.0)
     monkeypatch.setattr(transcribe.t, "read_audio", read)
     found = transcribe.transcribe_file(tmp_path / "day.ogg")
     assert [(s["start"], s["end"], s["text"]) for s in found] == spoken
-    assert max(asked) <= 30
+    assert max(asked) <= 100
+    assert sum(asked) < 450 + 2 * 30
 
 
 def test_windows_starts_the_keeper_not_the_app_that_asked(tmp_path, monkeypatch):
